@@ -1,0 +1,26 @@
+{
+  "name": "weline-better-dsh",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Identity, expert, plan and lock gates for DSH, with a per-project route and file-digest index. Configure it on the DSH Plugins page.",
+  "icon": "./assets/icon.png",
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./assets/*": "./assets/*"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

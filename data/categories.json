@@ -1,0 +1,149 @@
+{
+  "source": "/Users/weline/Project/Official/框架/app/code/Weline/Ai/doc/AI硬规则索引.md",
+  "note": "Generic constraints distilled from that index. Framework-specific rules are excluded: they bind one repo, not every project. `triggers` is per language on purpose: this work is mostly Chinese, so a Chinese instruction must hit without any English word in it. `discipline` is the bridge from wording to expert.",
+  "categories": [
+    {
+      "name": "ui",
+      "kind": "coding",
+      "discipline": "frontend",
+      "triggers": {
+        "zh": ["界面", "交互", "按钮", "表单", "面板", "布局", "样式", "配色", "对比度", "美化", "视觉", "图标", "下拉", "标签页", "设置页", "间距", "圆角", "开关", "深色模式", "响应式"],
+        "en": ["interface", "layout", "button", "form", "panel", "beautify", "polish the ui", "contrast", "dark mode", "responsive", "icon"]
+      },
+      "rules": [
+        "每个可交互控件先定 默认/悬停/聚焦/禁用/校验失败/保存中 六态，缺态即未完成。",
+        "失焦才校验，错误文案贴字段并配图标与颜色，禁止只用 tooltip。"
+      ]
+    },
+    {
+      "name": "prototype",
+      "kind": "coding",
+      "discipline": "frontend",
+      "triggers": {
+        "zh": ["原型", "线框", "示意图", "草图", "动效", "低保真"],
+        "en": ["prototype", "wireframe", "mockup", "sketch"]
+      },
+      "rules": [
+        "先原型状态模型，再谈实现：它要回答的问题决定值不值得建。",
+        "原型保持可丢弃：不接生产配置，不留清理债。"
+      ]
+    },
+    {
+      "name": "design",
+      "kind": "coding",
+      "discipline": "design",
+      "triggers": {
+        "zh": ["设计", "风格", "排版", "字体", "信息层级", "审美", "留白"],
+        "en": ["design", "typography", "hierarchy", "spacing", "aesthetic"]
+      },
+      "rules": [
+        "先定层级与强调预算，再谈颜色与间距。",
+        "一屏一个主操作；破坏性操作要二次确认或可撤销。"
+      ]
+    },
+    {
+      "name": "debug",
+      "kind": "coding",
+      "discipline": "coding",
+      "triggers": {
+        "zh": ["找问题", "找根因", "为什么报错", "为什么慢", "定位", "排查", "诊断", "超时", "间歇失败", "结果不对", "报错", "卡住", "慢"],
+        "en": ["debug", "find the cause", "why does it fail", "root cause", "troubleshoot", "slow", "timeout"]
+      },
+      "rules": [
+        "先读日志再读代码，引用首现时间与 file:line。",
+        "症状不是根因：一直收敛到出错分支被点名为止。"
+      ]
+    },
+    {
+      "name": "acceptance",
+      "kind": "coding",
+      "discipline": "coding",
+      "triggers": {
+        "zh": ["改动前验证", "本地验证", "上线", "发布", "复验", "验收", "跑通", "自测"],
+        "en": ["verify", "verified", "deployed", "release", "acceptance"]
+      },
+      "rules": [
+        "部署不等于验证：在真实目标上跑命令并贴退出码与输出。",
+        "给不出命令、退出码、输出，就写「未验证」。"
+      ]
+    },
+    {
+      "name": "no-coverup",
+      "kind": "coding",
+      "discipline": "coding",
+      "triggers": {
+        "zh": ["掩盖", "吞异常", "空 catch", "静默", "假成功", "弱化断言", "删测试", "跳过测试", "临时补丁", "打补丁", "绕过", "根因修复"],
+        "en": ["cover up", "swallow", "silent fallback", "weaken", "skip test", "hotfix", "workaround"]
+      },
+      "rules": [
+        "不得为了让检查变绿而弱化检查：修因或如实报告。",
+        "不吞异常、不静默降级、不删/跳测试。"
+      ]
+    },
+    {
+      "name": "defect-truth",
+      "kind": "coding",
+      "discipline": "coding",
+      "triggers": {
+        "zh": ["缺陷清单", "问题清单", "剩余几项", "真缺陷", "误报", "假装测试", "审计", "复盘"],
+        "en": ["defect list", "false positive", "audit", "regression list"]
+      },
+      "rules": [
+        "清单每条标 真（可复现）/假（为何不成立）/未验证（下一步命令）。",
+        "未验证项不计入剩余总数与进度百分比。"
+      ]
+    },
+    {
+      "name": "requirement",
+      "kind": "any",
+      "discipline": "any",
+      "triggers": {
+        "zh": ["需求澄清", "用户故事", "验收标准", "用例规格", "需求分析", "先理解"],
+        "en": ["clarify", "use case", "spec", "requirement"]
+      },
+      "rules": [
+        "先用自己话复述需求并取得确认，再写代码。",
+        "一条需求对应一条可用命令判定的验收。"
+      ]
+    },
+    {
+      "name": "legacy-cleanup",
+      "kind": "coding",
+      "discipline": "coding",
+      "triggers": {
+        "zh": ["废弃清理", "清理旧代码", "死代码", "遗留", "双路径", "兼容老逻辑", "孤儿引用", "删除旧"],
+        "en": ["dead code", "legacy", "deprecated", "cleanup"]
+      },
+      "rules": [
+        "删旧路径属于本次改动，不是以后再说的事。",
+        "留下悬空引用就是缺陷：要么删干净，要么别开始。"
+      ]
+    },
+    {
+      "name": "reporting",
+      "kind": "any",
+      "discipline": "any",
+      "triggers": {
+        "zh": ["简述", "汇报", "结论", "总结", "人话", "说重点", "结论置尾"],
+        "en": ["summary", "verdict", "brief", "report"]
+      },
+      "rules": [
+        "先说结果再说原因，结论放最后。",
+        "没有命令、退出码与输出，不写「完成」。"
+      ]
+    },
+    {
+      "name": "user-adjustment",
+      "kind": "any",
+      "discipline": "any",
+      "triggers": {
+        "zh": ["调参数", "调风格", "口径", "一定要这样", "以后都", "默认改成"],
+        "en": ["always do this", "from now on", "change the default"]
+      },
+      "rules": [
+        "参数或风格调整是长期规则，不是一次性补丁。",
+        "同回合写回项目自己的规则源。"
+      ]
+    }
+  ]
+}

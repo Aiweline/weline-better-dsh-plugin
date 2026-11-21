@@ -1,0 +1,144 @@
+# Bundle layer for weline-better-dsh.
+#
+# One row composes the plugin. The profile's own cordis.patch.yml carries user
+# overrides only, so a fresh profile gets a working plugin the moment this bundle
+# is listed in dsh.profile.bundles — no second file to copy, no install step.
+#
+# The row id doubles as the settings namespace: dsh-settings describes this entry
+# under `id`, the client reads its form through `configForms.get('weline-better-dsh')`,
+# and the Plugins page renders `plugins.row.config` keyed `<package>#<row id>`.
+# All three have to agree, which is why the id is deliberately the package name.
+- insert:
+    - id: weline-better-dsh
+      name: "weline-better-dsh"
+      config:
+        # Tools that mutate the workspace. Read-only tools are never gated.
+        guardedTools:
+          - bash
+          - edit
+          - write
+          - pwsh
+          - apply_patch
+          - notebook_edit
+          - multi_edit
+          - delete
+          - move
+        # Only these name a single file in their arguments, so only these can be
+        # checked against the shared lock table.
+        lockTools:
+          - edit
+          - write
+          - apply_patch
+        # Gates, each switchable from the Plugins page.
+        requireIdentity: 'on'
+        # An expert only counts when it carries web research: at least 2 source
+        # URLs and 3 numbered procedure steps. Experts are stored per project in
+        # <project>/.dsh/identity.yml and mirrored to the shared ~/.dsh/experts.yml
+        # library, so another project can import them instead of re-researching.
+        requireExperts: 'on'
+        # Strong mode: every new requirement is judged again, and a discipline with no
+        # cited expert must be raised with the user instead of being worked around.
+        # Turn it off to keep the older, looser behaviour (a capability that merely
+        # mentions the word counts as coverage).
+        strongMode: 'on'
+        # Infer the intent behind the whole conversation before planning, and cut the
+        # work into TDD steps (failing check first). Both are prompt rules the plugin
+        # checks: an intent line is asked for, and a plan with no check step is named
+        # in the prompt instead of being silently accepted.
+        inferIntent: 'on'
+        tdd: 'on'
+        # Challenge before complying: a request that destroys state, contradicts the
+        # project rules or rests on a wrong premise gets one concrete objection and a
+        # safer alternative first. An explicit 我确认/必须这样/别问了 overrides it.
+        challenge: 'on'
+        # When a gate blocks: 'decide' resolves it itself (default); 'ask' stops to ask.
+        # Under 'decide' an unchecked question blocks the next action, so the session
+        # checks the repo/web before it asks the user anything.
+        askPolicy: decide
+        # A frontend/theme/route change owes the reader a URL; the plugin records what
+        # each turn wrote and blocks the next action until the report names it.
+        requireUrls: 'on'
+        # A fault must be diagnosed before it is patched: the gate wants a named cause
+        # plus something observed (a log line, a reproduction, a file:line).
+        debugFirst: 'on'
+        # Writes outside the project (project root, ~/.dsh, scratch) must be raised with
+        # the user first; reads anywhere stay allowed.
+        scopeGuard: 'on'
+        # Interruption is not cancellation: a new message amends the work in flight
+        # unless the user says stop; the prompt then names what is still unfinished.
+        carryOver: 'on'
+        # Architecture work keeps a dated document with a diagram at the project root;
+        # the code change waits until that document is updated.
+        archDoc: 'on'
+        # One request ends only when what it broke is fixed and the check has been
+        # re-run; stopping to ask is not a fix.
+        finishFix: 'on'
+        # Before acting, refine the user's request into a structured prompt with
+        # role, background, explicit/implicit need, success criteria, acceptance
+        # cases, anti-patterns and output format. Default on so vague requests
+        # never reach code as-is.
+        promptEngineering: 'on'
+        # Domain routing: the model declares the disciplines the current
+        # instruction needs (code, operations, design...), and this gate checks
+        # that a cited expert claims each one. A requirement that shifts domain
+        # mid-task has to be re-declared, so it cannot ride on the first expert.
+        requireDomain: 'on'
+        # Standards: frontend, design, UI and framework backend work is refused
+        # until the discipline's rules are recorded with better_dsh(op:"standard").
+        # The discipline list is configuration; emptying it turns the check off.
+        # SOLID stays in the standing contract, not here: it has no off switch.
+        requireStandards: 'on'
+        # Prompt framing: the session picks one of RTF / ICIO / CO-STAR / CRISPE and
+        # a thinking method (CoT or ToT) when it declares the disciplines, and the
+        # chosen slots are rendered into the prompt. The choice is the session's
+        # judgement, so the plugin only refuses to run on an unstated one.
+        requireFramework: 'on'
+        standardDomains:
+          - frontend
+          - design
+          - ui
+          - backend
+          - framework
+        requirePlan: 'on'
+        enforceLock: 'on'
+        # Name stale file digests and the route shortcut in the prompt. Turning
+        # this off keeps the stored routes/digests working, only the reminder goes.
+        requireDigest: 'on'
+        # A lock older than this was left behind by an interrupted session: the prompt
+        # names it so the next session decides to release it or take it over.
+        lockStaleHours: 12
+        # Understanding must be stated before the plan gate opens.
+        # 0 = no length limit: the analysis is still asked for, but never counted.
+        minUnderstandingChars: 0
+        # Every report must carry both the numbers and one plain-language line.
+        # Structural check only: the plugin cannot judge prose, it can require the
+        # line to exist next to the evidence.
+        plainMarker: '人话：'
+        # Fail open after this many denials in one turn, so the gate can never loop.
+        maxDenialsPerTurn: 3
+        # --- Tunable metrics -------------------------------------------------
+        # Only values that change what the plugin accepts live here. The refusal
+        # wording and the standing contract are built in on purpose: a tunable
+        # string nobody edits is just a place to get misconfigured.
+        # An expert counts only when it carries this much research.
+        minSources: 2
+        minProcedureSteps: 3
+        # A stored route must carry this many steps to be worth replaying.
+        routeMinSteps: 2
+        # Route scoring: 1 = wording only, 0 = tags only; default splits them.
+        tagWeight: 0.7
+        # 0-1 score at or above which a stored route is called a close match,
+        # and the floor below which it is not shown at all.
+        routeMatchMin: 0.5
+        routeHintMin: 0.3
+        # How many stale digests one prompt may name.
+        staleReportLimit: 5
+        # Aliases are language-free: the session declares domains + tags, and the
+        # catalogue's alias list (Chinese and English side by side) only resolves a
+        # tag or phrase to a category. Whatever hits is remembered per project in
+        # <project>/.dsh/routes/vocabulary.json as tag -> discipline.
+        # Plan mode owns the planning phase; stand down while it is active.
+        yieldToPlanMode: 'on'
+        # Project rules, in the same compressed logic language the prompt uses.
+        # Identity, experts and learned rules live in <project>/.dsh/identity.yml.
+        rules: []
