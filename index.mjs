@@ -166,8 +166,8 @@ ANALYSE: understand the instruction, then match it. DOMAINS come from that analy
 DOMAIN-SHIFT: a new user instruction re-opens it. If it leaves the declared domains (coding -> operations), declare the new one and get an expert that covers it before writing again.
 STANDARDS: frontend, design, UI and framework backend work is not written without a recorded standard. Record the one you will hold yourself to with better_dsh(op:"standard", domains:[...], rules:[...]) before the first write; a standard with no rule does not count.
 SOLID: every code change keeps single responsibility, open/closed, Liskov, interface segregation and dependency inversion. When a rule above would force a design that breaks one, say so before writing instead of writing it.
-LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write.
-LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record it in the same turn with better_dsh(op:"rule", text:"<their words>") — the plugin injects recorded rules into every later request, and drops what was never written down.
+LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
+LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record its distilled core in the same turn with better_dsh(op:"rule", text:"<one short line: the constraint itself>"). Never copy the whole message: keep one normative proposition, drop narrative, examples and background — when a long request ends in criticism or correction, that closing correction is the point to record. The plugin injects recorded rules into every later request, and drops what was never written down.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
 PLAN: understand -> say the understanding -> todo_write one item per step -> keep exactly one in_progress -> mark completed when proven.`
 
@@ -1189,6 +1189,51 @@ function heldBy(table, self) {
 }
 
 /**
+ * Record that a session is waiting on a lock someone else holds, so the wait
+ * survives in the prompt instead of living only in one denial. The session
+ * keeps working on other files and only comes back to this path when the
+ * step that edits it is due.
+ * @param {Map<string, Map<string, string>>} bySession waiting paths per session id.
+ * @param {string} self the waiting session's owner id.
+ * @param {string} path canonical lock-table key of the wanted file.
+ * @param {string} holder the owner currently holding the lock.
+ * @returns {Map<string, string>} the session's waiting map.
+ */
+function noteWaiting(bySession, self, path, holder) {
+  let waits = bySession.get(self)
+  if (waits === undefined) {
+    waits = new Map()
+    bySession.set(self, waits)
+  }
+  waits.set(path, holder)
+  return waits
+}
+
+/**
+ * Drop waiting entries that no longer block the session: the lock is gone,
+ * or the session ended up holding it itself. Holders are refreshed in place
+ * so the prompt names the current owner, not a stale one.
+ * @param {string} table lock table path.
+ * @param {string} self the waiting session's owner id.
+ * @param {Map<string, string>} waiting path -> holder, mutated in place.
+ * @returns {string[]} paths that just became available to this session.
+ */
+function pruneWaiting(table, self, waiting) {
+  const locks = readLocks(table)
+  const freed = []
+  for (const path of [...waiting.keys()]) {
+    const held = locks.get(path)
+    if (held === undefined || held.status !== 'LOCK' || held.owner === self) {
+      waiting.delete(path)
+      freed.push(path)
+    } else {
+      waiting.set(path, held.owner)
+    }
+  }
+  return freed
+}
+
+/**
  * The user's explicit approval for this project, if one is standing.
  *
  * The plugin cannot hear the user, so an approval has to be written down: the
@@ -1965,7 +2010,7 @@ export const __internals = {
   normalizeTags, readVocabulary, learnVocabulary, matchRoutes, normalizeTriggers,
   reportGaps, readApproval, recordApproval, approvalActive, isReadOnlyCommand, statesConstraint, bashWriteTargets,
   hasCheckStep, CHECK_MARKERS, isHighRiskInstruction, statesInsistence, lastAssistantText, CHALLENGE_MARKERS,
-  asksQuestion, statesSelfCheck, SELF_CHECK_MARKERS, isDeliverySensitive, namesUrl, staleLocks, heldBy,
+  asksQuestion, statesSelfCheck, SELF_CHECK_MARKERS, isDeliverySensitive, namesUrl, staleLocks, heldBy, noteWaiting, pruneWaiting,
   isBugInstruction, statesRootCause, intentGaps, INTENT_GROUPS, allowedRoots, insideRoots, cancelsWork, CANCEL_MARKERS,
   isArchitectureWork, architectureGap, ARCH_FILE, GATE_GROUPS, readProjectGates, withProjectGates, PROJECT_GATES, admitsFailure, CHECK_PATTERN,
 }
@@ -2013,6 +2058,8 @@ export function apply(ctx, rawConfig) {
   const progressByAgent = new WeakMap()
   /** Per-turn gate state: seq of the turn's first event, and how often we denied. */
   const turns = new WeakMap()
+  /** Locks each session is waiting on, path -> holder, until they free or are taken. */
+  const waitingBySession = new Map()
   // Captured from the injected scope below. The system-prompt section cannot read
   // `ctx.sessionProjections` itself: this plugin only injects `systemPrompt`, and
   // Cordis throws on touching an uninjected service.
@@ -2106,7 +2153,7 @@ export function apply(ctx, rawConfig) {
         const instructionNow = turns.get(context.agent)?.instruction ?? ''
         if (statesInsistence(instructionNow)) {
           parts.push('USER INSISTED: they overrode the pushback in their own words. Comply, do the safest version, '
-            + 'and record the decision with better_dsh(op:"rule", text:"<what they insisted on>").')
+            + 'and record the decision as one distilled line with better_dsh(op:"rule", text:"<the core of what they insisted on, not their whole message>").')
         } else if (isHighRiskInstruction(instructionNow)) {
           parts.push('CHALLENGE: this instruction destroys or overwrites state. State one concrete objection and the '
             + 'safer alternative you will take, then do the reversible version (back up first, verify, then act). Ask '
@@ -2232,8 +2279,9 @@ export function apply(ctx, rawConfig) {
       if (stampNow?.constraint === true) {
         const rulesNow = (identity?.rules ?? []).length
         if (rulesNow <= (stampNow.rulesAtStart ?? 0)) {
-          parts.push('LEARNED CHECK: this instruction set a standing constraint. Record it now with '
-            + 'better_dsh(op:"rule", text:"<the user words>") so it survives the session; '
+          parts.push('LEARNED CHECK: this instruction set a standing constraint. Record its distilled core now with '
+            + 'better_dsh(op:"rule", text:"<one short line: the constraint itself, not a copy of the message>") so it survives the session; '
+            + 'if a long request ends in criticism, record that closing correction, not the whole request. '
             + 'a constraint that only lives in the transcript is lost.')
         }
       }
@@ -2259,6 +2307,21 @@ export function apply(ctx, rawConfig) {
       if (mine.length > 0) {
         parts.push(`YOU HOLD (${mine.length}): release each of these as soon as its task is done, `
           + `so the next session is not blocked: ${mine.slice(0, 5).join(', ')}`)
+      }
+      const waiting = waitingBySession.get(self)
+      if (waiting !== undefined && waiting.size > 0) {
+        const freed = pruneWaiting(LOCK_TABLE, self, waiting)
+        if (waiting.size === 0) waitingBySession.delete(self)
+        if (freed.length > 0) {
+          parts.push(`WAITING LOCKS FREED: available to lock when their edit step comes up: ${freed.slice(0, 5).join(', ')}`)
+        }
+        if (waiting.size > 0) {
+          parts.push(`WAITING LOCKS (${waiting.size}): this session waits on these files — `
+            + [...waiting].slice(0, 5).map(([path, holder]) => `${path} held by ${holder}`).join('; ')
+            + '. Do not block on them yet: finish other independent work first, recheck each one only when its edit '
+            + 'step comes up (python3 ~/.dsh/bin/filelock.py status <path>), and block-wait (filelock.py wait) '
+            + 'only when nothing else can proceed without it.')
+        }
       }
       if (current.requireDigest) {
         const stale = staleDigests(session.header?.cwd).slice(0, current.staleReportLimit)
@@ -3165,8 +3228,10 @@ export function apply(ctx, rawConfig) {
               + `python3 ~/.dsh/bin/filelock.py lock ${target} --owner ${owner} — then retry the same command.`, false)
           }
           if (held.owner !== owner) {
+            noteWaiting(waitingBySession, owner, target, held.owner)
             return deny(`Rejected: this command writes ${target}, which is locked by ${held.owner}. `
-              + 'Wait for it to be released (recheck every 10s), then lock it for yourself.', false)
+              + 'Added to this session waiting locks: keep working on other files first, recheck it when that '
+              + 'edit step comes up, and block-wait only when nothing else can proceed without it.', false)
           }
         }
       }
@@ -3181,7 +3246,10 @@ export function apply(ctx, rawConfig) {
             return deny(`Rejected: ${raw} is not locked. Run: python3 ~/.dsh/bin/filelock.py lock ${raw} --owner ${owner} — then retry.`, false)
           }
           if (held.owner !== owner) {
-            return deny(`Rejected: ${raw} is locked by ${held.owner}. Wait for it to be released (recheck every 10s), then lock it for ${owner}.`, false)
+            noteWaiting(waitingBySession, owner, key, held.owner)
+            return deny(`Rejected: ${raw} is locked by ${held.owner}. Added to this session waiting locks: `
+              + 'keep working on other files first, recheck it when that edit step comes up, '
+              + 'and block-wait only when nothing else can proceed without it.', false)
           }
         }
       }
