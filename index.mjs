@@ -26,6 +26,7 @@
  *                 summary is provably out of date rather than quietly wrong.
  */
 
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -87,6 +88,8 @@ const VOCABULARY_FILE = 'vocabulary.json'
 const CATEGORY_FILE = 'categories.json'
 /** Shipped, editable catalogue of generic constraints distilled from other rule sets. */
 const CATALOGUE_FILE = fileURLToPath(new URL('./data/categories.json', import.meta.url))
+/** The directory this plugin's own files live in — the only path the update route may touch. */
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
 /**
  * Prompt frameworks the router may choose between, written as their slot order.
@@ -144,6 +147,8 @@ const IDENTITY_TOOL = 'better_dsh'
 
 /** Read-only state document the settings panel fetches; the browser uses it document-relative. */
 const STATE_ROUTE = '/weline-better-dsh/state'
+/** Version-update route: GET compares with the GitHub remote, POST is the user's explicit fast-forward. */
+const UPDATE_ROUTE = '/weline-better-dsh/update'
 
 /**
  * Projects this process has seen, newest last.
@@ -165,7 +170,8 @@ EXPERT-BUILD: research the web first (>=2 sources), distil capabilities + number
 ANALYSE: understand the instruction, then match it. DOMAINS come from that analysis, not from a glance. Put the analysis in your reply or in analysis:"..." (>= minUnderstandingChars). Declare better_dsh(op:"domain", domains:["coding"], tags:["debug","ui"]). Tags are the capability labels a later op:"match" uses, so tag what the work actually needs.
 DOMAIN-SHIFT: a new user instruction re-opens it. If it leaves the declared domains (coding -> operations), declare the new one and get an expert that covers it before writing again.
 STANDARDS: frontend, design, UI and framework backend work is not written without a recorded standard. Record the one you will hold yourself to with better_dsh(op:"standard", domains:[...], rules:[...]) before the first write; a standard with no rule does not count.
-SOLID: every code change keeps single responsibility, open/closed, Liskov, interface segregation and dependency inversion. When a rule above would force a design that breaks one, say so before writing instead of writing it.
+SOLID: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：开发的时候遵守solid原则，这个是死的系统规则，必须在编码的时候遵守 — every code change keeps single responsibility, open/closed, Liskov, interface segregation and dependency inversion; check all five before writing, and when a rule above would force a design that breaks one, say so before writing instead of writing it.
+SELF-REVIEW: before reporting a code change done, re-read the diff and answer three things in the report: WHY (the requirement that forces this change), IMPACT (behaviour it changes + callers/configs/docs/tests that must change with it), BUG-SCAN (boundary, junk-input, error-path and regression checks actually run, with their output quoted). A change reported without this triage is not finished.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
 LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record its distilled core in the same turn with better_dsh(op:"rule", text:"<one short line: the constraint itself>"). Never copy the whole message: keep one normative proposition, drop narrative, examples and background — when a long request ends in criticism or correction, that closing correction is the point to record. The plugin injects recorded rules into every later request, and drops what was never written down.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
@@ -1991,6 +1997,90 @@ function targetPath(tool, args) {
   return typeof candidate === 'string' ? candidate : undefined
 }
 
+/**
+ * Run one git command inside the plugin's own directory, never a user-chosen path.
+ * Resolves instead of throwing: every failure is data the panel shows verbatim.
+ */
+function runGit(args, timeoutMs = 30_000) {
+  return new Promise((resolve) => {
+    execFile('git', ['-C', PLUGIN_DIR, ...args], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error, stdout, stderr) => {
+      const code = error === null ? 0 : (typeof error.code === 'number' ? error.code : 1)
+      const spawnError = error !== null && typeof error.code !== 'number' ? String(error.code ?? error.message) : ''
+      resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), spawnError })
+    })
+  })
+}
+
+/**
+ * Compare this plugin's directory with its GitHub remote. Read-only: fetch moves
+ * the remote refs, nothing in the working tree. A failed fetch still reports the
+ * local state, with the reason in `error`.
+ * @returns {Promise<object>} current/latest SHAs, behind/ahead counts, tags, dirty flag.
+ */
+async function checkUpdate() {
+  const state = {
+    dir: PLUGIN_DIR, build: BUILD, isRepo: false, remote: '', branch: '',
+    current: '', latest: '', behind: 0, ahead: 0, dirty: false,
+    latestTag: '', nearestTag: '', error: '',
+  }
+  const inside = await runGit(['rev-parse', '--is-inside-work-tree'])
+  if (inside.code !== 0 || inside.stdout.trim() !== 'true') {
+    state.error = inside.spawnError === 'ENOENT' ? 'git executable not found' : 'not a git repository'
+    return state
+  }
+  state.isRepo = true
+  const remote = await runGit(['remote', 'get-url', 'origin'])
+  state.remote = remote.code === 0 ? remote.stdout.trim() : ''
+  const fetched = await runGit(['fetch', '--tags', '--quiet', 'origin'], 60_000)
+  if (fetched.code !== 0 && fetched.stderr.trim().length > 0) state.error = `fetch failed: ${fetched.stderr.trim().slice(0, 200)}`
+  const branch = await runGit(['symbolic-ref', '--short', 'HEAD'])
+  state.branch = branch.code === 0 ? branch.stdout.trim() : ''
+  const head = await runGit(['rev-parse', 'HEAD'])
+  state.current = head.code === 0 ? head.stdout.trim() : ''
+  let target = state.branch || 'main'
+  const headRef = await runGit(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+  if (headRef.code === 0) target = headRef.stdout.trim().replace(/^origin\//u, '')
+  const remoteHead = await runGit(['rev-parse', `origin/${target}`])
+  state.latest = remoteHead.code === 0 ? remoteHead.stdout.trim() : ''
+  if (state.latest !== '') {
+    const behind = await runGit(['rev-list', '--count', `HEAD..origin/${target}`])
+    state.behind = behind.code === 0 ? Number(behind.stdout.trim()) || 0 : 0
+    const ahead = await runGit(['rev-list', '--count', `origin/${target}..HEAD`])
+    state.ahead = ahead.code === 0 ? Number(ahead.stdout.trim()) || 0 : 0
+  }
+  const status = await runGit(['status', '--porcelain'])
+  state.dirty = status.code === 0 && status.stdout.trim().length > 0
+  const tags = await runGit(['tag', '--sort=-creatordate'])
+  state.latestTag = tags.code === 0 ? (tags.stdout.trim().split('\n')[0] ?? '') : ''
+  const describe = await runGit(['describe', '--tags', '--always'])
+  state.nearestTag = describe.code === 0 ? describe.stdout.trim() : ''
+  return state
+}
+
+/**
+ * The user's explicit choice to update: a fast-forward pull of the plugin's own
+ * directory. Anything else — dirty tree, local commits, no remote, nothing behind —
+ * is refused with the reason instead of being forced.
+ * @returns {Promise<object>} ok flag, git output, and the state after the attempt.
+ */
+async function applyUpdate() {
+  const before = await checkUpdate()
+  if (!before.isRepo) return { ok: false, error: before.error || 'not a git repository', output: '', state: before }
+  if (before.dirty) return { ok: false, error: 'working tree has uncommitted changes; commit or stash them first', output: '', state: before }
+  if (before.behind <= 0) return { ok: false, error: 'already up to date with the remote', output: '', state: before }
+  if (before.ahead > 0) return { ok: false, error: `local has ${before.ahead} unpushed commit(s); push or reset them first`, output: '', state: before }
+  const pulled = await runGit(['pull', '--ff-only'], 120_000)
+  const after = await checkUpdate()
+  const output = `${pulled.stdout}${pulled.stderr}`.slice(0, 2000)
+  return {
+    ok: pulled.code === 0,
+    error: pulled.code === 0 ? '' : (pulled.stderr.trim() || pulled.stdout.trim() || `git pull exited ${pulled.code}`).slice(0, 400),
+    output,
+    state: after,
+    note: pulled.code === 0 ? 'updated; restart or reload DSH so the running instance loads the new code' : '',
+  }
+}
+
 export const name = 'weline-better-dsh'
 export const inject = ['systemPrompt']
 /**
@@ -2013,6 +2103,7 @@ export const __internals = {
   asksQuestion, statesSelfCheck, SELF_CHECK_MARKERS, isDeliverySensitive, namesUrl, staleLocks, heldBy, noteWaiting, pruneWaiting,
   isBugInstruction, statesRootCause, intentGaps, INTENT_GROUPS, allowedRoots, insideRoots, cancelsWork, CANCEL_MARKERS,
   isArchitectureWork, architectureGap, ARCH_FILE, GATE_GROUPS, readProjectGates, withProjectGates, PROJECT_GATES, admitsFailure, CHECK_PATTERN,
+  checkUpdate, applyUpdate, runGit, UPDATE_ROUTE, PLUGIN_DIR,
 }
 
 export function apply(ctx, rawConfig) {
@@ -3440,5 +3531,30 @@ export function apply(ctx, rawConfig) {
         })
       },
     }), 'weline-better-dsh: learned state')
+  })
+
+  // Version update. GET only reads the remote comparison; POST is the user's
+  // explicit choice and refuses anything but a clean fast-forward of this plugin's
+  // own directory. The panel shows the git output verbatim.
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'prefix',
+      path: UPDATE_ROUTE,
+      resource: async (request) => {
+        const json = (value, status = 200) => new Response(JSON.stringify(value), {
+          status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          const state = await checkUpdate()
+          if (request.method === 'HEAD') return new Response('', { headers: { 'cache-control': 'no-store' } })
+          return json(state)
+        }
+        if (request.method === 'POST') {
+          const result = await applyUpdate()
+          return json(result, result.ok ? 200 : 409)
+        }
+        return new Response('', { status: 405, headers: { 'cache-control': 'no-store' } })
+      },
+    }), 'weline-better-dsh: version update')
   })
 }

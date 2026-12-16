@@ -106,6 +106,23 @@ window.__ModuleLoader__.load({
         taggedRoutes: 'Tagged routes',
         tagWeightNow: 'Tag weight',
         reportMetrics: 'Report knobs',
+        update: 'Version update',
+        updateHint: 'Compares this plugin with its GitHub remote. Checking only reads; updating fast-forwards the plugin directory and needs a DSH restart to take effect.',
+        updateCurrent: 'Current',
+        updateLatest: 'Latest on GitHub',
+        updateBehind: 'Behind',
+        updateAhead: 'Ahead',
+        updateCheck: 'Check',
+        updateChecking: 'Checking…',
+        updateNow: 'Update now',
+        updateUpdating: 'Updating…',
+        upToDate: 'Already up to date.',
+        updateAvailable: 'Update available.',
+        updateDone: 'Updated — restart or reload DSH to run the new code.',
+        updateFailed: 'Update refused.',
+        updateDirty: 'Working tree has uncommitted changes; update is blocked until they are committed.',
+        updateNotRepo: 'This installation is not a git repository, so it cannot self-update.',
+        updateError: 'Could not reach the update endpoint.',
       },
       zh: {
         nav: 'Weline Better DSH',
@@ -190,6 +207,23 @@ window.__ModuleLoader__.load({
         taggedRoutes: '带标签路线',
         tagWeightNow: '标签权重',
         reportMetrics: '报告参数',
+        update: '版本更新',
+        updateHint: '对比本插件与 GitHub 远程。检查只读取；更新会快进合并插件目录，需重启 DSH 才生效。',
+        updateCurrent: '当前版本',
+        updateLatest: 'GitHub 最新',
+        updateBehind: '落后',
+        updateAhead: '领先',
+        updateCheck: '检查更新',
+        updateChecking: '检查中…',
+        updateNow: '立即更新',
+        updateUpdating: '更新中…',
+        upToDate: '已是最新。',
+        updateAvailable: '有可用更新。',
+        updateDone: '已更新——重启或重载 DSH 后生效。',
+        updateFailed: '更新被拒绝。',
+        updateDirty: '工作区有未提交改动，更新已阻止，请先提交。',
+        updateNotRepo: '该安装不是 git 仓库，无法自动更新。',
+        updateError: '无法连接更新接口。',
       },
     }
 
@@ -344,6 +378,9 @@ window.__ModuleLoader__.load({
         const [tab, setTab] = React.useState('gates')
         const [, setLocaleTick] = React.useState(0)
         const [learned, setLearned] = React.useState(undefined)
+        const [update, setUpdate] = React.useState(undefined)
+        const [updateBusy, setUpdateBusy] = React.useState(false)
+        const [updateMsg, setUpdateMsg] = React.useState(null)
 
         React.useEffect(() => {
           if (form === null || form === undefined) return () => {}
@@ -388,6 +425,32 @@ window.__ModuleLoader__.load({
             .catch(() => { setLearned(null) })
         }
         React.useEffect(() => { loadLearned() }, [])
+
+        /** Version update: GET only reads the remote comparison, POST is the user's explicit pull. */
+        const loadUpdate = () => {
+          if (typeof fetch !== 'function') { setUpdate(null); return }
+          setUpdate(undefined)
+          fetch('weline-better-dsh/update', { cache: 'no-store' })
+            .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
+            .then((value) => { setUpdate(value) })
+            .catch(() => { setUpdate(null) })
+        }
+        const applyPluginUpdate = () => {
+          if (updateBusy === true || update === undefined || update === null) return
+          setUpdateBusy(true)
+          setUpdateMsg(null)
+          fetch('weline-better-dsh/update', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+            .then((response) => response.json())
+            .then((value) => {
+              setUpdate(value.state === undefined || value.state === null ? update : value.state)
+              setUpdateMsg(value.ok === true
+                ? { ok: true, text: t('updateDone') }
+                : { ok: false, text: `${t('updateFailed')} ${String(value.error ?? '')}`.trim() })
+            })
+            .catch(() => { setUpdateMsg({ ok: false, text: t('updateError') }) })
+            .finally(() => { setUpdateBusy(false) })
+        }
+        React.useEffect(() => { loadUpdate() }, [])
 
         const value = snapshot.value ?? {}
         const disabled = snapshot.writable === false || form === null || form === undefined
@@ -619,6 +682,7 @@ window.__ModuleLoader__.load({
             tabButton('gates', t('gates')),
             tabButton('learned', t('learned')),
             tabButton('arch', t('architecture')),
+            tabButton('update', t('update')),
           ]),
           failed ? h('p', { key: 'fail', className: 'wb-note wb-note-danger', role: 'alert' }, t('saveFailed')) : null,
           disabled ? h('p', { key: 'ro', className: 'wb-note', role: 'status' }, t('readOnly')) : null,
@@ -688,6 +752,63 @@ window.__ModuleLoader__.load({
                   ` · ${learned.architecture.path}`,
                 ])
                 : null,
+            ])
+            : null,
+          tab === 'update'
+            ? h('div', { key: 'update', className: 'wb-card' }, [
+              h('div', { key: 'h', className: 'wb-cardhead' }, [
+                t('update'),
+                h('button', {
+                  key: 'check', type: 'button', className: 'wb-btn', style: { marginLeft: '10px', fontSize: '12px' },
+                  disabled: update === undefined,
+                  onClick: () => { loadUpdate() },
+                }, update === undefined ? t('updateChecking') : t('updateCheck')),
+                h('button', {
+                  key: 'apply', type: 'button', className: 'wb-btn', style: { marginLeft: '6px', fontSize: '12px' },
+                  disabled: updateBusy === true || update === undefined || update === null
+                    || update.isRepo !== true || update.dirty === true || update.behind <= 0,
+                  onClick: () => { applyPluginUpdate() },
+                }, updateBusy === true ? t('updateUpdating') : t('updateNow')),
+              ]),
+              h('div', { key: 'n', className: 'wb-cardnote' }, t('updateHint')),
+              update === undefined
+                ? h('div', { key: 'loading', className: 'wb-note', role: 'status' }, t('updateChecking'))
+                : update === null
+                  ? h('div', { key: 'err', className: 'wb-note wb-note-danger', role: 'alert' }, t('updateError'))
+                  : h('div', { key: 'body' }, [
+                    h(Row, { key: 'r1' }, [
+                      h('span', { key: 'l', className: 'wb-rowlabel' }, t('updateCurrent')),
+                      h('span', { key: 'v', className: 'wb-rowsmall', style: { fontFamily: 'ui-monospace, Menlo, monospace' } },
+                        `${update.build ?? ''}${update.current ? ` · ${String(update.current).slice(0, 7)}` : ''}${update.branch ? ` · ${update.branch}` : ''}`),
+                    ]),
+                    h(Row, { key: 'r2' }, [
+                      h('span', { key: 'l', className: 'wb-rowlabel' }, t('updateLatest')),
+                      h('span', { key: 'v', className: 'wb-rowsmall', style: { fontFamily: 'ui-monospace, Menlo, monospace' } },
+                        `${update.latest ? String(update.latest).slice(0, 7) : '—'}${update.latestTag ? ` · ${update.latestTag}` : ''}`),
+                    ]),
+                    h(Row, { key: 'r3' }, [
+                      h('span', { key: 'l', className: 'wb-rowlabel' }, `${t('updateBehind')} / ${t('updateAhead')}`),
+                      h('span', { key: 'v', className: 'wb-rowsmall' }, `${update.behind} / ${update.ahead}`),
+                    ]),
+                    update.isRepo !== true
+                      ? h('div', { key: 'st', className: 'wb-note wb-note-danger', role: 'alert' }, t('updateNotRepo'))
+                      : update.dirty === true
+                        ? h('div', { key: 'st', className: 'wb-note wb-note-danger', role: 'alert' }, t('updateDirty'))
+                        : update.behind > 0
+                          ? h('div', { key: 'st', className: 'wb-note', role: 'status' }, t('updateAvailable'))
+                          : h('div', { key: 'st', className: 'wb-note', role: 'status' }, t('upToDate')),
+                    typeof update.error === 'string' && update.error.length > 0
+                      ? h('div', { key: 'fe', className: 'wb-note wb-note-danger', role: 'alert' }, update.error)
+                      : null,
+                    updateMsg === null ? null : h('div', {
+                      key: 'um',
+                      className: updateMsg.ok === true ? 'wb-note' : 'wb-note wb-note-danger',
+                      role: updateMsg.ok === true ? 'status' : 'alert',
+                    }, updateMsg.text),
+                    typeof update.remote === 'string' && update.remote.length > 0
+                      ? h('div', { key: 'rm', className: 'wb-note' }, update.remote)
+                      : null,
+                  ]),
             ])
             : null,
           tab === 'learned'
