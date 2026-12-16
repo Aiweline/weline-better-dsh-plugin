@@ -171,7 +171,7 @@ ANALYSE: understand the instruction, then match it. DOMAINS come from that analy
 DOMAIN-SHIFT: a new user instruction re-opens it. If it leaves the declared domains (coding -> operations), declare the new one and get an expert that covers it before writing again.
 STANDARDS: frontend, design, UI and framework backend work is not written without a recorded standard. Record the one you will hold yourself to with better_dsh(op:"standard", domains:[...], rules:[...]) before the first write; a standard with no rule does not count.
 SOLID: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：开发的时候遵守solid原则，这个是死的系统规则，必须在编码的时候遵守 — every code change keeps single responsibility, open/closed, Liskov, interface segregation and dependency inversion; check all five before writing, and when a rule above would force a design that breaks one, say so before writing instead of writing it.
-SELF-REVIEW: before reporting a code change done, re-read the diff and answer three things in the report: WHY (the requirement that forces this change), IMPACT (behaviour it changes + callers/configs/docs/tests that must change with it), BUG-SCAN (boundary, junk-input, error-path and regression checks actually run, with their output quoted). A change reported without this triage is not finished.
+CODE-REVIEW: before reporting a code change done, re-read the diff and answer five things in the report: WHY (the requirement that forces this change), IMPACT (behaviour it changes + callers/configs/docs/tests that must change with it), BUG-SCAN (boundary, junk-input, error-path and regression checks actually run, with their output quoted), SOLID-CHECK (single responsibility, open/closed, Liskov, interface segregation, dependency inversion — flag any violation and fix or justify it), REQUIREMENT-FIT (does the code actually do what was asked, no more no less — name any gap). A change reported without this triage is not finished. For OOP-style languages (Python/Java/C#/TS classes), prefer class-based design with clear interfaces over procedural scripts; when a rule above would force a design that breaks SOLID, say so before writing instead of writing it.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
 LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record its distilled core in the same turn with better_dsh(op:"rule", text:"<one short line: the constraint itself>"). Never copy the whole message: keep one normative proposition, drop narrative, examples and background — when a long request ends in criticism or correction, that closing correction is the point to record. The plugin injects recorded rules into every later request, and drops what was never written down.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
@@ -3353,6 +3353,38 @@ export function apply(ctx, rawConfig) {
       // enforcement; there is nothing to veto.
 
       return decision
+    })
+
+    // Post-write self-check. Every successful write/edit/apply_patch gets a
+    // reminder appended to its result content, so the model cannot report the
+    // change done without answering the CODE-REVIEW checklist first. This is
+    // the hook the user asked for: not a suggestion in the prompt, but a
+    // runtime nudge attached to the exact tool result that needs auditing.
+    scoped.on('tools/post-execute', async (exec, result, next) => {
+      const decision = await next()
+      if (decision.kind !== 'accept') return decision
+      if (result.isError !== false) return decision
+      const tool = exec.name
+      // Only file-writing tools owe the audit; reads and bash stay untouched.
+      if (!DEFAULT_LOCK_TOOLS.includes(tool)) return decision
+      const reminder = 'CODE-REVIEW REQUIRED before reporting this change done: re-read the diff and answer WHY (the requirement that forces this change), IMPACT (behaviour it changes + callers/configs/docs/tests that must change), BUG-SCAN (boundary, junk-input, error-path, regression checks actually run with output quoted), SOLID-CHECK (single responsibility, open/closed, Liskov, interface segregation, dependency inversion — flag violations), REQUIREMENT-FIT (does the code do exactly what was asked). A change reported without this triage is not finished.'
+      // A value-based accept cannot also carry content (the pipeline forbids
+      // replacing both), so that path gets the reminder as an extra context
+      // message instead of a content block.
+      if (decision.value !== undefined) {
+        return {
+          ...decision,
+          additionalContexts: [
+            ...(decision.additionalContexts ?? []),
+            { role: 'user', id: `post-execute-${Date.now()}`, content: [{ type: 'text', text: reminder }], source: { kind: 'user' } },
+          ],
+        }
+      }
+      const base = decision.content ?? result.content
+      return {
+        ...decision,
+        content: [...base, { type: 'text', text: reminder }],
+      }
     })
   })
 
