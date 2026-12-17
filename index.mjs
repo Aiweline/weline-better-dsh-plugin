@@ -168,6 +168,7 @@ const CORE_RULES = `IDENTITY: project .dsh/identity.yml, else ~/.dsh/identity.ym
 EXPERTS: identity.experts[] (it also carries a ready-made library other projects share). Route the task to a listed expert yourself. If none covers it, STOP and ask the user whether to create one; never improvise missing expertise.
 EXPERT-BUILD: research the web first (>=2 sources), distil capabilities + numbered procedure + failure modes, cite source URLs, then record with better_dsh(op:"expert"). An uncited expert does not count and work stays blocked.
 ANALYSE: understand the instruction, then match it. DOMAINS come from that analysis, not from a glance. Put the analysis in your reply or in analysis:"..." (>= minUnderstandingChars). Declare better_dsh(op:"domain", domains:["coding"], tags:["debug","ui"]). Tags are the capability labels a later op:"match" uses, so tag what the work actually needs.
+UNDERSTAND: after a requirement arrives and before any guarded tool runs, your reply must present three things to the user: your understanding of the requirement in your own words, a plain-language version a non-engineer understands (a line starting with "人话："), and the constraint points you will work under — assumptions, boundaries, risks. The plugin refuses the first write until all three appear; presenting them is part of the work, not a formality.
 DOMAIN-SHIFT: a new user instruction re-opens it. If it leaves the declared domains (coding -> operations), declare the new one and get an expert that covers it before writing again.
 STANDARDS: frontend, design, UI and framework backend work is not written without a recorded standard. Record the one you will hold yourself to with better_dsh(op:"standard", domains:[...], rules:[...]) before the first write; a standard with no rule does not count.
 SOLID: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：开发的时候遵守solid原则，这个是死的系统规则，必须在编码的时候遵守 — every code change keeps single responsibility, open/closed, Liskov, interface segregation and dependency inversion; check all five before writing, and when a rule above would force a design that breaks one, say so before writing instead of writing it.
@@ -506,6 +507,7 @@ const CONFIG_FIELDS = {
   requireFramework: { label: 'Gate: require a prompt framework and a thinking method', default: 'on' },
   standardDomains: { label: 'Disciplines that must have a recorded standard', default: ['frontend', 'design', 'ui', 'backend', 'framework'] },
   requirePlan: { label: 'Gate: require understanding and a plan', default: 'on' },
+  requireUnderstand: { label: 'Gate: present understanding + plain version + constraints before work', default: 'on' },
   stageGate: { label: 'Gate: writes require a declared stage; testcase allows only test files', default: 'on' },
   verifyDone: { label: 'Gate: DONE marker needs verification + review evidence before commit', default: 'on' },
   enforceLock: { label: 'Gate: require a file lock before writing', default: 'on' },
@@ -528,7 +530,7 @@ const CONFIG_FIELDS = {
 /** The gate switches, spelled as strings so DSH's native form can edit them. */
 const GATE_KEYS = [
   'requireIdentity', 'requireExperts', 'requireDomain', 'requireStandards', 'requireFramework',
-  'requirePlan', 'stageGate', 'verifyDone', 'enforceLock', 'requireDigest', 'yieldToPlanMode',
+  'requirePlan', 'requireUnderstand', 'stageGate', 'verifyDone', 'enforceLock', 'requireDigest', 'yieldToPlanMode',
   'promptEngineering',
 ]
 
@@ -713,6 +715,7 @@ function resolveConfig(raw) {
     requireFramework: flag(settings.requireFramework),
     standardDomains: new Set(strings(settings.standardDomains).map(item => item.toLowerCase())),
     requirePlan: flag(settings.requirePlan),
+    requireUnderstand: flag(settings.requireUnderstand),
     stageGate: flag(settings.stageGate),
     verifyDone: flag(settings.verifyDone),
     enforceLock: flag(settings.enforceLock),
@@ -2298,6 +2301,48 @@ function assistantTextSince(session, fromSeq) {
   return total
 }
 
+/** All assistant text written since a log position, joined — for content checks. */
+function assistantBlobSince(session, fromSeq) {
+  const parts = []
+  for (const event of session.snapshotEvents(fromSeq, session.seq)) {
+    if (event.type !== 'assistant/message') continue
+    const content = event.data?.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    }
+  }
+  return parts.join('\n')
+}
+
+/** Minimum size of the understanding itself before the presentation counts. */
+const UNDERSTAND_MIN_CHARS = 200
+
+/** Words that count as naming the constraint points of a plan. */
+const CONSTRAINT_HINT_RE = /约束|constraint|前提|假设|assumption|boundary|out of scope|限制|风险/i
+
+/**
+ * What an understanding presentation still owes, empty when complete.
+ * Three parts: the analysis itself, the plain-language line, and the
+ * constraint points — matching the UNDERSTAND rule in CORE_RULES.
+ * @param text assistant replies joined since the instruction started.
+ * @param plainMarker the configured plain-language marker (default 人话：).
+ */
+function understandingGaps(text, plainMarker) {
+  const blob = String(text ?? '')
+  const gaps = []
+  if (blob.length < UNDERSTAND_MIN_CHARS) {
+    gaps.push(`the understanding itself (>= ${UNDERSTAND_MIN_CHARS} characters, ${blob.length} so far)`)
+  }
+  if (!blob.includes(plainMarker)) {
+    gaps.push(`the plain-language line starting with "${plainMarker}"`)
+  }
+  if (!CONSTRAINT_HINT_RE.test(blob)) {
+    gaps.push('the constraint points (assumptions, boundaries, risks)')
+  }
+  return gaps
+}
+
 /** Read the calling session's todo list; `null` means this turn has not written one. */
 function readTodos(projections, session) {
   try {
@@ -2441,6 +2486,7 @@ export const __internals = {
   TRIAGE_MARKERS, MAX_DONE_CORRECTIONS, stageWriteAllowed, missingTriageMarkers,
   doneCorrectionSteer, unverifiedFinishSteer,
   MARKER_LEARN_RE, learnedRulesIn, persistLearnedRule,
+  assistantBlobSince, understandingGaps, UNDERSTAND_MIN_CHARS, CONSTRAINT_HINT_RE,
   statesFeedback, FEEDBACK_MARKERS, normalizeExamples,
 }
 
@@ -3793,6 +3839,20 @@ export function apply(ctx, rawConfig) {
       if (config.requireFramework && !waived && state.domains !== undefined
         && (state.domains.framework === undefined || state.domains.thinking === undefined)) {
         return deny(config.deny.framework)
+      }
+
+      // Understanding first: a requirement is not worked on until the reply has
+      // shown the user the analysis, the plain-language version and the
+      // constraint points. Read tools stay free, so exploring before presenting
+      // is still allowed — only the first guarded call waits for the presentation.
+      if (config.requireUnderstand && !waived) {
+        const gaps = understandingGaps(assistantBlobSince(session, state.baseSeq), config.plainMarker)
+        if (gaps.length > 0) {
+          return deny('Rejected: work cannot start before the requirement is presented. '
+            + `Missing: ${gaps.join('; ')}. Reply with your understanding in your own words, `
+            + `a line starting with "${config.plainMarker}", and the constraint points `
+            + '(assumptions, boundaries, risks) — then retry.')
+        }
       }
 
       if (config.requirePlan && !waived) {
