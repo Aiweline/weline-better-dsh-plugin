@@ -27,7 +27,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -175,6 +175,7 @@ CODE-REVIEW: before reporting a code change done, re-read the diff and answer fi
 NO-FALLBACK-HARDCODE: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：禁止兜底硬编码 — never write fallback/hardcoded values that mask a missing abstraction, config, or dependency. When a required value is absent, fail loudly or demand configuration; do not silently degrade to a default that hides the gap. This applies to magic strings, hardcoded URLs/paths/IDs, silent catch-and-continue, and default parameters that paper over missing setup. During CODE-REVIEW, BUG-SCAN must include a check for fallback hardcoding: grep the diff for default values, magic strings, and silent catch blocks that hide missing setup.
 TEST-INTEGRITY: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：验证用例禁止自欺欺人 — never write fake or self-deceiving test cases just to make checks pass. After writing test cases, re-read them against the actual requirement: does each case assert the real expected behaviour, or does it only confirm what the code happens to do? If the test logic is wrong, fix the test design first, then continue development. A test that cannot fail when the requirement is violated is not a test.
 DEPLOY-USER: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：操作 Weline 框架部署时必须遵守框架配置的部署用户 — identify which user the framework is configured to deploy as (weline) before running any deploy command, and never run framework commands as root directly. If the current shell is root or the deploy user is unknown, stop and confirm the deploy user first.
+MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and participates in each phase. On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review, or a short custom name; the plugin then injects that phase's governing rules (test-case integrity, code review, requirement re-check) into your next step. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin then steers you to git commit and push before the turn closes. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
 LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record its distilled core in the same turn with better_dsh(op:"rule", text:"<one short line: the constraint itself>"). Never copy the whole message: keep one normative proposition, drop narrative, examples and background — when a long request ends in criticism or correction, that closing correction is the point to record. The plugin injects recorded rules into every later request, and drops what was never written down.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
@@ -195,6 +196,130 @@ const DENY_STALLED = 'Rejected: steps are pending but none is in_progress. Set t
 const MIN_SOURCES = 2
 /** Minimum numbered procedure steps an expert must record. */
 const MIN_STEPS = 3
+
+/**
+ * The stage markers the MARKERS rule asks the assistant to emit.
+ * `<<<WBD:STAGE:name>>>` opens a phase; `<<<WBD:DONE>>>` claims the work is
+ * complete and lets the plugin steer the commit-and-push step.
+ */
+const MARKER_STAGE_RE = /<<<WBD:STAGE:([a-z][a-z0-9-]{0,31})>>>/gu
+const MARKER_DONE_RE = /<<<WBD:DONE>>>/u
+
+/**
+ * What the plugin injects when a stage marker appears. The marker names the
+ * phase; this table carries the rule that phase must obey, so the reminder
+ * lands exactly when the work it governs starts instead of as one blanket
+ * preamble the model has already forgotten by the time it matters.
+ */
+const STAGE_REMINDERS = {
+  requirement: '阶段 requirement：回顾需求——动手前先把用户原始需求复述或对齐，确认本阶段目标与验收方式。',
+  testcase: '阶段 testcase：TEST-INTEGRITY——写用例前先对照需求确认每条用例断言的是真实预期；写完复查用例逻辑，逻辑有问题先修用例设计再继续开发。',
+  code: '阶段 code：回顾需求——写代码前确认需求点；写完整体检查有无 bug/缺陷、是否符合需求；遵守 SOLID，禁止兜底硬编码。',
+  review: '阶段 review：CODE-REVIEW——汇报完成前重读 diff，逐项回答 WHY / IMPACT / BUG-SCAN / SOLID-CHECK / REQUIREMENT-FIT。',
+}
+
+/** Reminder for a stage name the table does not know: still name the phase goal. */
+function stageReminder(stage) {
+  return STAGE_REMINDERS[stage]
+    ?? `阶段 ${stage}：先对照需求确认本阶段目标与验收方式，再开始该阶段工作。`
+}
+
+/**
+ * Marker protocol state per session.
+ *
+ * pendingStages — stage markers seen since the last pre-step, each with the
+ *   event seq that carried it; consumed (and cleared) when reminders are
+ *   appended to the next step's messages.
+ * remindedStages — stages already reminded for the current user instruction,
+ *   so a repeated marker does not spam the same rule every step.
+ * doneSeq — seq of the newest <<<WBD:DONE>>> marker, or undefined.
+ * pushSteered — the auto commit-and-push steer was already spent for this
+ *   user instruction; without it a DONE marker repeated after the steer would
+ *   loop the turn forever.
+ */
+const markerStates = new Map()
+
+function markerStateFor(session) {
+  const key = session?.id ?? session
+  let state = markerStates.get(key)
+  if (state === undefined) {
+    state = { pendingStages: new Map(), remindedStages: new Set(), doneSeq: undefined, pushSteered: false }
+    markerStates.set(key, state)
+  }
+  return state
+}
+
+/** A new user instruction starts a fresh marker episode. */
+function resetMarkerState(session) {
+  markerStates.set(session?.id ?? session, { pendingStages: new Map(), remindedStages: new Set(), doneSeq: undefined, pushSteered: false })
+}
+
+/** Text of one assistant/message event, or '' when it carries none. */
+function assistantEventText(event) {
+  const content = event?.data?.message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+}
+
+/**
+ * Fold one committed session event into the marker state.
+ * Only assistant/message events can carry markers; everything else returns fast.
+ */
+function noteSessionEvent(session, event) {
+  if (event?.type !== 'assistant/message') return
+  const text = assistantEventText(event)
+  if (!text.includes('<<<WBD:')) return
+  const state = markerStateFor(session)
+  for (const match of text.matchAll(MARKER_STAGE_RE)) {
+    const stage = match[1]
+    if (!state.pendingStages.has(stage)) state.pendingStages.set(stage, event.seq)
+  }
+  if (MARKER_DONE_RE.test(text) && (state.doneSeq === undefined || event.seq > state.doneSeq)) {
+    state.doneSeq = event.seq
+  }
+}
+
+/**
+ * Build the reminder messages for stages whose marker arrived since the last
+ * step, skipping stages already reminded for this user instruction.
+ * @returns {object[]} UserMessage-shaped objects to append to the step.
+ */
+function pendingStageReminders(session) {
+  const state = markerStateFor(session)
+  const reminders = []
+  for (const stage of state.pendingStages.keys()) {
+    state.pendingStages.delete(stage)
+    if (state.remindedStages.has(stage)) continue
+    state.remindedStages.add(stage)
+    reminders.push({
+      role: 'user',
+      id: randomUUID(),
+      content: [{ type: 'text', text: `[weline-better-dsh] ${stageReminder(stage)}` }],
+      source: { kind: 'weline-better-dsh', form: 'notice' },
+    })
+  }
+  return reminders
+}
+
+/** The steer that turns a DONE marker into the commit-and-push step. */
+function commitPushSteer() {
+  return {
+    role: 'user',
+    id: randomUUID(),
+    content: [{
+      type: 'text',
+      text: '[weline-better-dsh] <<<WBD:DONE>>> received: you declared the work complete. '
+        + 'Now finish the delivery: inspect `git status`, stage the intended changes, '
+        + '`git commit` with a concise message, and `git push` to the current branch\'s upstream. '
+        + 'If the working directory is not a git repository, has no remote, or there is nothing to commit, '
+        + 'skip silently and just confirm done. Report the commit hash and push result.',
+    }],
+    source: { kind: 'weline-better-dsh', form: 'notice' },
+  }
+}
 
 /**
  * Editable settings, declared as the plugin's `Config`.
@@ -2110,6 +2235,8 @@ export const __internals = {
   isBugInstruction, statesRootCause, intentGaps, INTENT_GROUPS, allowedRoots, insideRoots, cancelsWork, CANCEL_MARKERS,
   isArchitectureWork, architectureGap, ARCH_FILE, GATE_GROUPS, readProjectGates, withProjectGates, PROJECT_GATES, admitsFailure, CHECK_PATTERN,
   checkUpdate, applyUpdate, runGit, UPDATE_ROUTE, PLUGIN_DIR,
+  MARKER_STAGE_RE, MARKER_DONE_RE, STAGE_REMINDERS, stageReminder, markerStateFor, resetMarkerState,
+  noteSessionEvent, pendingStageReminders, commitPushSteer, assistantEventText,
 }
 
 export function apply(ctx, rawConfig) {
@@ -2438,9 +2565,28 @@ export function apply(ctx, rawConfig) {
     interpolate: false,
   }), 'weline-better-dsh: policy section')
 
-  ctx.on('agent/pre-step', ({ agent, messages }, next) => {
+  // Marker protocol intake: assistant/message events land here as they commit,
+  // so stage markers are known before the next step's pre-step runs.
+  ctx.on('session/event', (session, event) => {
+    noteSessionEvent(session, event)
+  })
+
+  // DONE marker -> commit-and-push steer. turn-stopping runs while the turn is
+  // still open, so steering here keeps it alive for exactly one more step; the
+  // pushSteered flag makes a repeated DONE marker a no-op instead of a loop.
+  ctx.on('agent/turn-stopping', ({ agent }) => {
+    const state = markerStates.get(agent.session?.id ?? agent.session)
+    if (state === undefined || state.doneSeq === undefined || state.pushSteered) return
+    state.pushSteered = true
+    agent.steer(commitPushSteer())
+  })
+
+  ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
     const userMessages = messages.filter(message => message.source?.kind === 'user')
     if (userMessages.length > 0) {
+      // A new instruction starts a fresh marker episode: pending reminders,
+      // reminded stages, the DONE seq and the spent push steer all reset.
+      resetMarkerState(agent.session)
       // The instruction itself is kept with the turn state: the router below reads
       // it to check that the declared disciplines match what was actually asked.
       const instruction = userMessages
@@ -2476,7 +2622,16 @@ export function apply(ctx, rawConfig) {
         rulesAtStart: (readIdentity(agent.session.header?.cwd)?.rules ?? []).length,
       })
     }
-    return next()
+    const decision = await next()
+    // Stage markers the assistant emitted since the last step become reminder
+    // messages on this step, so each phase's rules arrive when the phase starts.
+    if (decision?.kind === 'enter' && Array.isArray(decision.messages)) {
+      const reminders = pendingStageReminders(agent.session)
+      if (reminders.length > 0) {
+        return { ...decision, messages: [...decision.messages, ...reminders] }
+      }
+    }
+    return decision
   })
 
   // DSH command surface: `/init` runs the same routine as the tool op, so a project can
