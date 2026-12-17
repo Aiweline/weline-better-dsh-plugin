@@ -179,7 +179,7 @@ DEPLOY-USER: 死规则，写死在插件系统规则（CORE_RULES）里，不属
 EVIDENCE-TRUTH: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：结论必须分三档 — verified（附命令原文 + exit code + 输出原文片段）、inferred（写明依据与缺哪一环）、unverified（明说不知道与下一步命令）；unverified 不计入完成数。数字取不到写 n/a 或 blocked，禁止估算、禁止四舍五入冒充实测、禁止用记忆或旧报告冒充本轮实测——每轮必须重新取数并记录时间。工具失败记 blocked 并附原始错误串，不用常识或行业通例顶替。
 NO-DISCARD: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：禁止用 checkout/restore/clean/stash 等丢弃未提交改动——工作区可能有其他会话的在制品；确需回退先备份再动手，并在报告里说明动了什么。
 COMMIT-SCOPE: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：git commit 只包含本次任务实际改动的文件，禁止 git add -A 裹挟无关改动；push 前检查 origin 独有 commit，存在他人/他会话的提交时先说明再决定 rebase 或照常推送。
-MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and enforces each phase. On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review (debug and deploy also have rules), or a short custom name; the plugin injects that phase's governing rules and gates writes by it: nothing may be written before a stage is declared, and the testcase stage allows only test files. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin verifies the evidence (a check ran after the last write, the report carries the five CODE-REVIEW labels, plan steps are done) and only then steers you to git commit and push — a DONE without evidence is sent back. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
+MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and enforces each phase. PIPELINE for any instruction that changes files: first emit <<<WBD:STAGE:split>>> — decompose the requirement into a numbered detail list, self-check it for omissions and defects, present it and wait for the user's confirmation; only after the user confirms emit <<<WBD:CONFIRM>>> on its own line, then record the confirmed plan with todo_write (atomic independent items may run in parallel; mark each completed as it finishes). On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review (debug and deploy also have rules), or a short custom name; the plugin injects that phase's governing rules and gates writes by it: nothing may be written before a stage is declared, code/testcase writes are refused until <<<WBD:CONFIRM>>> was emitted, and the testcase stage allows only test files. Before <<<WBD:DONE>>> run <<<WBD:STAGE:accept>>>: carry the original requirement and the split list, scan the diff, and verify every detail is covered. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin verifies the evidence (a check ran after the last write, the report carries the five CODE-REVIEW labels, plan steps are done, an accept pass was declared) and only then steers you to git commit and push — a DONE without evidence is sent back. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
 LEARN: self-learning is judged by you, not by keywords — no marker list decides what counts. Whenever you judge that the user's message carries a durable constraint, a correction of your behaviour, or a standing preference — however it is phrased, including a closing criticism at the end of a long request — emit a line <<<WBD:LEARN:one short normative sentence>>> where the text is the distilled rule itself, not a copy of the message. The plugin persists every LEARN marker into the project's rules, which are injected into every later request, so a rule that only lives in the transcript is lost. Skip one-off requests and anything an existing rule already covers. When a tool call fits better, better_dsh(op:"rule") still works; do not emit both for the same rule. Praise or criticism of an approach is a pattern, not a rule: record the distilled line with better_dsh(op:"example", kind:"positive" for what worked or "negative" for what to avoid, text:"<one short line>", tags:["<domains it applies to>"]); tagged examples are injected into later requirement analysis when the declared domains match, untagged ones always are.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
@@ -209,6 +209,13 @@ const MIN_STEPS = 3
 const MARKER_STAGE_RE = /<<<WBD:STAGE:([a-z][a-z0-9-]{0,31})>>>/gu
 const MARKER_DONE_RE = /<<<WBD:DONE>>>/u
 /**
+ * `<<<WBD:CONFIRM>>>` — the assistant declares the user confirmed the split
+ * detail list, opening the implementation phases. It is a claim like every
+ * other marker: the write gate trusts it, the reminder text defines what must
+ * have happened before it is emitted.
+ */
+const MARKER_CONFIRM_RE = /<<<WBD:CONFIRM>>>/u
+/**
  * `<<<WBD:LEARN:text>>>` — the assistant judged a user message worth keeping
  * and distilled it into one normative sentence. The plugin persists it into
  * the project identity's rules, so learning does not depend on the model
@@ -224,11 +231,13 @@ const MARKER_LEARN_RE = /<<<WBD:LEARN:([^\n>](?:[^\n]*?[^\n>])?)>>>/gu
  */
 const STAGE_REMINDERS = {
   requirement: '阶段 requirement：回顾需求——动手前先把用户原始需求复述或对齐，确认本阶段目标与验收方式。',
+  split: '阶段 split：需求分解——把用户需求拆成编号细节清单，逐条做遗漏与缺陷自检（边界、错误路径、调用方、配置、测试），向用户呈现并等待确认；本阶段只分析，禁止任何写入。用户确认后先发 <<<WBD:CONFIRM>>>，再用 todo_write 记录任务清单：原子独立项可以并发，完成一个标记一个 completed，全部完成才进 code。',
   testcase: '阶段 testcase：TEST-INTEGRITY——写用例前先对照需求确认每条用例断言的是真实预期；写完复查用例逻辑，逻辑有问题先修用例设计再继续开发。',
   code: '阶段 code：回顾需求——写代码前确认需求点；写完整体检查有无 bug/缺陷、是否符合需求；遵守 SOLID，禁止兜底硬编码。',
   review: '阶段 review：CODE-REVIEW——汇报完成前重读 diff，逐项回答 WHY / IMPACT / BUG-SCAN / SOLID-CHECK / REQUIREMENT-FIT。',
   debug: '阶段 debug：先读日志/复现定位根因（file:line + 复现命令）再动代码；禁止先猜后改。',
   deploy: '阶段 deploy：DEPLOY-USER——先确认部署用户（weline）再跑框架命令，禁止 root 直跑；先整理快照再发版。',
+  accept: '阶段 accept：需求验收——携带原始需求与 split 细节清单，扫描本次改动（git diff / touched 文件），逐条核对每个细节是否有对应实现并标 covered/missing；有 missing 先补再 <<<WBD:DONE>>>。',
 }
 
 /** Reminder for a stage name the table does not know: still name the phase goal. */
@@ -279,6 +288,36 @@ function resetMarkerState(session) {
   })
 }
 
+/**
+ * Split-confirm pipeline state per session.
+ *
+ * Unlike markerStates this survives resetMarkerState: the user's confirmation
+ * reply IS a new instruction, so per-instruction state cannot carry "the user
+ * already said yes" across the turn boundary. The flow resets only when a new
+ * instruction is not a short confirmation — a real new requirement demands a
+ * fresh split.
+ *
+ * splitSeen — <<<WBD:STAGE:split>>> was declared for the current task.
+ * confirmed — <<<WBD:CONFIRM>>> was emitted after the user confirmed.
+ */
+const flowStates = new Map()
+
+function flowStateFor(session) {
+  const key = session?.id ?? session
+  let flow = flowStates.get(key)
+  if (flow === undefined) {
+    flow = { splitSeen: false, confirmed: false }
+    flowStates.set(key, flow)
+  }
+  return flow
+}
+
+/**
+ * A short affirmative reply continues the pending split instead of starting a
+ * new task. Anything longer — or any new requirement — resets the pipeline.
+ */
+const CONFIRM_REPLY_RE = /^[\s。，,！!？?~～]*(?:确认|可以(?:开始)?|好的?|ok(?:ay)?|yes|继续|同意|没问题|开始吧|请开始|是的?|对|嗯+|行|go ahead|proceed)[\s。，,！!？?~～]*$/iu
+
 /** Text of one assistant/message event, or '' when it carries none. */
 function assistantEventText(event) {
   const content = event?.data?.message?.content
@@ -302,8 +341,10 @@ function noteSessionEvent(session, event) {
   for (const match of text.matchAll(MARKER_STAGE_RE)) {
     const stage = match[1]
     if (!state.pendingStages.has(stage)) state.pendingStages.set(stage, event.seq)
+    if (stage === 'split') flowStateFor(session).splitSeen = true
     lastStage = stage
   }
+  if (MARKER_CONFIRM_RE.test(text)) flowStateFor(session).confirmed = true
   // The last marker in the message is the phase the model says it is in now;
   // earlier ones in the same reply are transitions it already announced.
   if (lastStage !== undefined) state.currentStage = lastStage
@@ -411,17 +452,32 @@ const MAX_DONE_CORRECTIONS = 2
  * may be written; `testcase` may only touch test files (TEST_FILE_PATTERN);
  * `code`, `review` and custom stages may write anything — review legitimately
  * needs fix-up writes, and an unknown stage must not deadlock the session.
+ * `split` is analysis too. `code` and `testcase` additionally require the
+ * split-confirm pipeline to be open (<<<WBD:CONFIRM>>> seen): the requirement
+ * must be decomposed, self-checked and confirmed by the user before any
+ * implementation write. Review/debug/deploy and custom stages stay open —
+ * they run after the pipeline or must never deadlock the session.
  * @param stage currentStage from the marker state, undefined when none seen.
  * @param paths canonical write targets about to be modified.
+ * @param confirmed flowStateFor(session).confirmed — <<<WBD:CONFIRM>>> seen.
  * @returns {{ ok: boolean, reason?: string }}
  */
-function stageWriteAllowed(stage, paths) {
-  if (stage === undefined || stage === 'requirement') {
+function stageWriteAllowed(stage, paths, confirmed) {
+  if (stage === 'requirement' || stage === 'split') {
+    return {
+      ok: false,
+      reason: `Rejected: stage "${stage}" is analysis only — nothing may be written. `
+        + 'Present the requirement/decomposition to the user first; writes belong to a later phase.',
+    }
+  }
+  if (stage === undefined) {
     return {
       ok: false,
       reason: `Rejected: no work stage declared yet (current: ${stage ?? 'none'}). `
-        + 'Writes belong to a phase: emit <<<WBD:STAGE:testcase>>> for test files or '
-        + '<<<WBD:STAGE:code>>> for implementation on its own line, then retry the same call.',
+        + 'Writes belong to a phase: emit <<<WBD:STAGE:split>>> first to decompose the '
+        + 'requirement into a confirmed detail list, <<<WBD:STAGE:testcase>>> for test '
+        + 'files or <<<WBD:STAGE:code>>> for implementation on its own line, then retry '
+        + 'the same call.',
     }
   }
   if (stage === 'testcase') {
@@ -432,6 +488,16 @@ function stageWriteAllowed(stage, paths) {
         reason: `Rejected: stage "testcase" allows only test files; ${offender} is not one. `
           + 'Emit <<<WBD:STAGE:code>>> to leave the test phase, or write the test file instead.',
       }
+    }
+  }
+  if ((stage === 'code' || stage === 'testcase') && confirmed !== true) {
+    return {
+      ok: false,
+      reason: 'Rejected: the split-confirm pipeline is closed (no <<<WBD:CONFIRM>>> yet). '
+        + 'First emit <<<WBD:STAGE:split>>> on its own line, decompose the requirement into a '
+        + 'numbered detail list, self-check it for omissions and defects, and present it to '
+        + 'the user. Only after the user confirms, emit <<<WBD:CONFIRM>>> on its own line, '
+        + 'record the plan with todo_write, then retry this write.',
     }
   }
   return { ok: true }
@@ -2485,6 +2551,7 @@ export const __internals = {
   isArchitectureWork, architectureGap, ARCH_FILE, GATE_GROUPS, readProjectGates, withProjectGates, PROJECT_GATES, admitsFailure, CHECK_PATTERN,
   checkUpdate, applyUpdate, runGit, UPDATE_ROUTE, PLUGIN_DIR,
   MARKER_STAGE_RE, MARKER_DONE_RE, STAGE_REMINDERS, stageReminder, markerStateFor, resetMarkerState,
+  MARKER_CONFIRM_RE, flowStateFor, CONFIRM_REPLY_RE,
   noteSessionEvent, pendingStageReminders, commitPushSteer, assistantEventText,
   TRIAGE_MARKERS, MAX_DONE_CORRECTIONS, stageWriteAllowed, missingTriageMarkers,
   doneCorrectionSteer, unverifiedFinishSteer,
@@ -2683,7 +2750,7 @@ export function apply(ctx, rawConfig) {
       // stage marker names the phase, so the model sees the flag it controls.
       const currentStage = markerStateFor(session).currentStage
       if (currentStage !== undefined) {
-        parts.push(`STAGE: ${currentStage} — writes are gated by this phase (requirement: none, testcase: test files only, code/review/custom: any).`)
+        parts.push(`STAGE: ${currentStage} — writes are gated by this phase (requirement/split: none, testcase: test files only + needs <<<WBD:CONFIRM>>>, code: needs <<<WBD:CONFIRM>>>, review/custom: any).`)
       }
       // Only the standards that govern what this instruction declared: a project
       // accumulates rules over time, and re-sending all of them would cost tokens
@@ -2889,6 +2956,19 @@ export function apply(ctx, rawConfig) {
     if (open.length > 0) {
       gaps.push(`plan: ${open.length} step(s) still not completed`)
     }
+    // Acceptance pass: the DONE claim owes a stage:accept declaration in this
+    // instruction — the requirement carried back over the diff, every split
+    // detail checked for coverage. pendingStages counts too: a marker emitted
+    // in the DONE reply itself has not been drained into remindedStages yet.
+    const markerState = markerStateFor(agent.session)
+    const acceptSeen = markerState.currentStage === 'accept'
+      || markerState.pendingStages.has('accept')
+      || markerState.remindedStages.has('accept')
+    if (!acceptSeen) {
+      gaps.push('acceptance: no <<<WBD:STAGE:accept>>> pass this instruction — carry the '
+        + 'original requirement and the split detail list, scan the diff, verify every '
+        + 'detail is covered (mark covered/missing per item), then emit DONE again')
+    }
     return gaps
   }
 
@@ -2945,6 +3025,15 @@ export function apply(ctx, rawConfig) {
             : block?.type === 'text' && typeof block.text === 'string' ? block.text : '')).join(' ')
           : typeof message.content === 'string' ? message.content : ''))
         .join(' ')
+      // The split-confirm flow survives a confirmation reply: the user's "yes"
+      // arrives as a new instruction, so per-instruction state cannot carry it.
+      // A short affirmative keeps the pipeline open; anything else is a new
+      // task and demands a fresh split before writes resume.
+      const flow = flowStateFor(agent.session)
+      if (!(flow.splitSeen && CONFIRM_REPLY_RE.test(instruction.trim()))) {
+        flow.splitSeen = false
+        flow.confirmed = false
+      }
       // Interruption is not cancellation: the previous instruction stays in flight unless
       // the user said to stop, so an added requirement can be folded in.
       const before = turns.get(agent)
@@ -3744,7 +3833,7 @@ export function apply(ctx, rawConfig) {
       // counted as work that happened.
       if (config.stageGate && !consented && writtenNow.length > 0) {
         const markerState = markerStates.get(session.id)
-        const verdict = stageWriteAllowed(markerState?.currentStage, writtenNow)
+        const verdict = stageWriteAllowed(markerState?.currentStage, writtenNow, flowStateFor(session).confirmed)
         if (!verdict.ok) return deny(verdict.reason, false)
       }
       // A turn-local tick, not the session sequence: a fresh session starts at 0, so
