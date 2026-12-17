@@ -177,7 +177,7 @@ TEST-INTEGRITY: 死规则，写死在插件系统规则（CORE_RULES）里，不
 DEPLOY-USER: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：操作 Weline 框架部署时必须遵守框架配置的部署用户 — identify which user the framework is configured to deploy as (weline) before running any deploy command, and never run framework commands as root directly. If the current shell is root or the deploy user is unknown, stop and confirm the deploy user first.
 MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and enforces each phase. On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review (debug and deploy also have rules), or a short custom name; the plugin injects that phase's governing rules and gates writes by it: nothing may be written before a stage is declared, and the testcase stage allows only test files. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin verifies the evidence (a check ran after the last write, the report carries the five CODE-REVIEW labels, plan steps are done) and only then steers you to git commit and push — a DONE without evidence is sent back. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
-LEARN: self-learning is judged by you, not by keywords — no marker list decides what counts. Whenever you judge that the user's message carries a durable constraint, a correction of your behaviour, or a standing preference — however it is phrased, including a closing criticism at the end of a long request — emit a line <<<WBD:LEARN:one short normative sentence>>> where the text is the distilled rule itself, not a copy of the message. The plugin persists every LEARN marker into the project's rules, which are injected into every later request, so a rule that only lives in the transcript is lost. Skip one-off requests and anything an existing rule already covers. When a tool call fits better, better_dsh(op:"rule") still works; do not emit both for the same rule.
+LEARN: self-learning is judged by you, not by keywords — no marker list decides what counts. Whenever you judge that the user's message carries a durable constraint, a correction of your behaviour, or a standing preference — however it is phrased, including a closing criticism at the end of a long request — emit a line <<<WBD:LEARN:one short normative sentence>>> where the text is the distilled rule itself, not a copy of the message. The plugin persists every LEARN marker into the project's rules, which are injected into every later request, so a rule that only lives in the transcript is lost. Skip one-off requests and anything an existing rule already covers. When a tool call fits better, better_dsh(op:"rule") still works; do not emit both for the same rule. Praise or criticism of an approach is a pattern, not a rule: record the distilled line with better_dsh(op:"example", kind:"positive" for what worked or "negative" for what to avoid, text:"<one short line>", tags:["<domains it applies to>"]); tagged examples are injected into later requirement analysis when the declared domains match, untagged ones always are.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
 PLAN: understand -> say the understanding -> todo_write one item per step -> keep exactly one in_progress -> mark completed when proven.`
 
@@ -1334,6 +1334,31 @@ function normalizeStandards(value) {
 }
 
 /**
+ * Normalize recorded examples: user-verified patterns worth repeating
+ * (positive) or avoiding (negative). A bare string reads as positive; objects
+ * carry kind, text and optional tags that scope where the example surfaces.
+ * Bounded so a long-lived project cannot grow the prompt without limit.
+ */
+function normalizeExamples(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const text = item.trim()
+      if (text.length > 0) out.push({ kind: 'positive', text })
+      continue
+    }
+    if (item === null || typeof item !== 'object') continue
+    const text = typeof item.text === 'string' ? item.text.trim() : ''
+    if (text.length === 0) continue
+    const kind = item.kind === 'negative' ? 'negative' : 'positive'
+    const tags = strings(item.tags)
+    out.push(tags.length > 0 ? { kind, text, tags } : { kind, text })
+  }
+  return out.slice(-40)
+}
+
+/**
  * The recorded standard covering one declared discipline.
  * @param standards normalized standards.
  * @param domain the declared discipline.
@@ -1948,6 +1973,24 @@ function statesConstraint(text) {
   return CONSTRAINT_MARKERS.some(marker => wanted.includes(marker.toLowerCase()))
 }
 
+/** Words that mark praise or criticism of an approach, worth a positive/negative example. */
+const FEEDBACK_MARKERS = [
+  '不错', '很好', '很规范', '漂亮', '赞', '满意', '符合', 'good job', 'well done', 'great', 'nice', 'impressive',
+  '不对', '错了', '有问题', '差劲', '不行', '太啰嗦', '太复杂', '没必要', '多余', 'wrong', 'incorrect', 'sloppy',
+  'overengineered', 'overkill', 'unnecessary', 'too verbose',
+]
+
+/**
+ * Whether an instruction carries feedback on an approach — praise to reinforce
+ * or criticism to avoid — rather than a one-off request. Like statesConstraint
+ * this only triggers a reminder; the model still judges whether an example is
+ * worth recording.
+ */
+function statesFeedback(text) {
+  const wanted = String(text ?? '').toLowerCase()
+  return FEEDBACK_MARKERS.some(marker => wanted.includes(marker.toLowerCase()))
+}
+
 /** Phrases that count as hard evidence in a report. */
 const EVIDENCE_HINTS = ['exit=', 'exit code', '退出码', 'sha256', 'stdout', 'passed', 'passed,', '通过', 'bash ', 'command:', 'file:']
 
@@ -2152,6 +2195,7 @@ function writeIdentity(cwd, next) {
     experts: next.experts ?? normalizeExperts(current?.experts),
     rules: next.rules ?? strings(current?.rules),
     standards: next.standards ?? normalizeStandards(current?.standards),
+    examples: next.examples ?? normalizeExamples(current?.examples),
   }
   mkdirSync(dirname(target), { recursive: true })
   // JSON is valid YAML: readable by any YAML parser and by JSON.parse.
@@ -2397,6 +2441,7 @@ export const __internals = {
   TRIAGE_MARKERS, MAX_DONE_CORRECTIONS, stageWriteAllowed, missingTriageMarkers,
   doneCorrectionSteer, unverifiedFinishSteer,
   MARKER_LEARN_RE, learnedRulesIn, persistLearnedRule,
+  statesFeedback, FEEDBACK_MARKERS, normalizeExamples,
 }
 
 export function apply(ctx, rawConfig) {
@@ -2675,6 +2720,15 @@ export function apply(ctx, rawConfig) {
             + 'a constraint that only lives in the transcript is lost.')
         }
       }
+      if (stampNow?.feedback === true) {
+        const examplesNow = normalizeExamples(identity?.examples).length
+        if (examplesNow <= (stampNow.examplesAtStart ?? 0)) {
+          parts.push('EXAMPLES CHECK: the user praised or criticized an approach. Distill the pattern — not the message — '
+            + 'and record it with better_dsh(op:"example", kind:"positive" for what worked or "negative" for what to avoid, '
+            + 'text:"<one short line>", tags:["<domains it applies to>"]); tagged examples surface when a later requirement '
+            + 'declares matching domains, untagged ones always do. Skip one-off remarks.')
+        }
+      }
       const standingApproval = readApproval(session.header?.cwd)
       if (approvalActive(standingApproval)) {
         parts.push(`APPROVAL ACTIVE (${standingApproval.scope}): the user approved "${standingApproval.reason}". `
@@ -2682,6 +2736,20 @@ export function apply(ctx, rawConfig) {
       }
       if (current.rules.length > 0) parts.push(`PROJECT RULES:\n${current.rules.join('\n')}`)
       if (identity !== undefined && identity.rules.length > 0) parts.push(`LEARNED:\n${identity.rules.join('\n')}`)
+      // Examples surface where they apply: tagged ones only when the current
+      // declaration names a matching domain or tag, untagged ones always. Capped
+      // so a long history cannot crowd out the instruction itself.
+      const declaredNow = stampNow?.domains
+      const declaredSet = new Set(
+        [...(declaredNow?.declared ?? []), ...(declaredNow?.tags ?? [])].map(tag => String(tag).toLowerCase()))
+      const relevantExamples = normalizeExamples(identity?.examples)
+        .filter(item => !Array.isArray(item.tags) || item.tags.length === 0
+          || item.tags.some(tag => declaredSet.has(String(tag).toLowerCase())))
+        .slice(-12)
+      if (relevantExamples.length > 0) {
+        parts.push(`EXAMPLES (user-verified patterns — repeat the positive, avoid the negative):\n`
+          + relevantExamples.map(item => `${item.kind === 'negative' ? 'NEGATIVE' : 'POSITIVE'}: ${item.text}`).join('\n'))
+      }
       // The index is only worth keeping if its staleness is visible. A changed file
       // silently keeps an out-of-date digest, so stale ones are named here, once,
       // and cost nothing when the index is clean.
@@ -2834,6 +2902,9 @@ export function apply(ctx, rawConfig) {
       const carried = before === undefined || before.instruction === undefined || before.instruction.length === 0
         ? undefined
         : { instruction: before.instruction, pending: before.pendingSteps ?? 0 }
+      // One read serves both baselines: a stated constraint must become a rule, and
+      // praise or criticism must become a positive/negative example before turn end.
+      const identityAtStart = readIdentity(agent.session.header?.cwd)
       // A turn ends with a report, so what matters is whether the last action before that
       // report was a verification. Carry it over, then start counting again.
       const previousProgress = progressByAgent.get(agent) ?? { lastWrite: 0, lastCheck: 0 }
@@ -2853,7 +2924,9 @@ export function apply(ctx, rawConfig) {
         // A constraint the user states now has to become a rule before the turn ends;
         // this is the baseline the prompt checks the rule count against.
         constraint: statesConstraint(instruction),
-        rulesAtStart: (readIdentity(agent.session.header?.cwd)?.rules ?? []).length,
+        feedback: statesFeedback(instruction),
+        rulesAtStart: (identityAtStart?.rules ?? []).length,
+        examplesAtStart: (identityAtStart?.examples ?? []).length,
       })
     }
     const decision = await next()
@@ -2898,7 +2971,7 @@ export function apply(ctx, rawConfig) {
         + 'and its reusable routes and file digests. '
         + 'op:"domain" declares the disciplines the current instruction needs, so the domain gate can check them; '
         + 'op:"standard" records the style/quality rules a discipline is held to; '
-        + 'op:"show" inspects, op:"identity"/"rule" records text, '
+        + 'op:"show" inspects, op:"identity"/"rule"/"example" records text, '
         + 'op:"expert" records a researched expert (name + capabilities + procedure + sources), '
         + 'op:"library" lists the shared cited-expert library, op:"import" copies one from it, '
         + 'op:"match" finds routes already walked for a similar requirement (do this BEFORE exploring), '
@@ -2912,8 +2985,8 @@ export function apply(ctx, rawConfig) {
         properties: {
           op: {
             type: 'string',
-            enum: ['init', 'domain', 'standard', 'approval', 'show', 'identity', 'rule', 'expert', 'library', 'import', 'match', 'route', 'digest', 'prune'],
-            description: 'domain | standard | show | identity | rule | expert | library | import | match | route | digest | prune.',
+            enum: ['init', 'domain', 'standard', 'approval', 'show', 'identity', 'rule', 'example', 'expert', 'library', 'import', 'match', 'route', 'digest', 'prune'],
+            description: 'domain | standard | show | identity | rule | example | expert | library | import | match | route | digest | prune.',
           },
           domains: {
             type: 'array', items: { type: 'string' },
@@ -2952,7 +3025,12 @@ export function apply(ctx, rawConfig) {
             type: 'string',
             description: `op:"domain": the thinking method this requirement needs — ${Object.keys(THINKING_METHODS).join(' | ')}.`,
           },
-          text: { type: 'string', description: 'Identity or rule text (op identity/rule); requirement text (op match/route).' },
+          text: { type: 'string', description: 'Identity or rule text (op identity/rule/example); requirement text (op match/route).' },
+          kind: {
+            type: 'string',
+            enum: ['positive', 'negative'],
+            description: 'op:"example": positive = approach the user praised, repeat it; negative = approach they criticized, avoid it.',
+          },
           name: { type: 'string', description: 'Expert name (op expert/import).' },
           capabilities: {
             type: 'array', items: { type: 'string' },
@@ -3107,6 +3185,18 @@ export function apply(ctx, rawConfig) {
           path = op === 'identity'
             ? writeIdentity(cwd, { identity: text })
             : writeIdentity(cwd, { rules: [...(current?.rules ?? []), text] })
+        } else if (op === 'example') {
+          // Praise or criticism distilled to one pattern line. kind defaults to
+          // positive so a bare record still reads as "repeat this"; tags scope
+          // where the example surfaces during requirement analysis.
+          if (text.length === 0) throw new Error('text is required for op:"example"')
+          const kind = args?.kind === 'negative' ? 'negative' : 'positive'
+          const tags = strings(args?.tags)
+          const entry = tags.length > 0 ? { kind, text, tags } : { kind, text }
+          const existing = normalizeExamples(current?.examples)
+          path = writeIdentity(cwd, {
+            examples: [...existing.filter(item => !(item.kind === kind && item.text === text)), entry],
+          })
         } else if (op === 'expert') {
           if (name.length === 0) throw new Error('name is required for op:"expert"')
           const tuning = live()
