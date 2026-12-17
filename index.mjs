@@ -177,7 +177,7 @@ TEST-INTEGRITY: 死规则，写死在插件系统规则（CORE_RULES）里，不
 DEPLOY-USER: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：操作 Weline 框架部署时必须遵守框架配置的部署用户 — identify which user the framework is configured to deploy as (weline) before running any deploy command, and never run framework commands as root directly. If the current shell is root or the deploy user is unknown, stop and confirm the deploy user first.
 MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and enforces each phase. On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review (debug and deploy also have rules), or a short custom name; the plugin injects that phase's governing rules and gates writes by it: nothing may be written before a stage is declared, and the testcase stage allows only test files. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin verifies the evidence (a check ran after the last write, the report carries the five CODE-REVIEW labels, plan steps are done) and only then steers you to git commit and push — a DONE without evidence is sent back. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
-LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record its distilled core in the same turn with better_dsh(op:"rule", text:"<one short line: the constraint itself>"). Never copy the whole message: keep one normative proposition, drop narrative, examples and background — when a long request ends in criticism or correction, that closing correction is the point to record. The plugin injects recorded rules into every later request, and drops what was never written down.
+LEARN: self-learning is judged by you, not by keywords — no marker list decides what counts. Whenever you judge that the user's message carries a durable constraint, a correction of your behaviour, or a standing preference — however it is phrased, including a closing criticism at the end of a long request — emit a line <<<WBD:LEARN:one short normative sentence>>> where the text is the distilled rule itself, not a copy of the message. The plugin persists every LEARN marker into the project's rules, which are injected into every later request, so a rule that only lives in the transcript is lost. Skip one-off requests and anything an existing rule already covers. When a tool call fits better, better_dsh(op:"rule") still works; do not emit both for the same rule.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
 PLAN: understand -> say the understanding -> todo_write one item per step -> keep exactly one in_progress -> mark completed when proven.`
 
@@ -204,6 +204,13 @@ const MIN_STEPS = 3
  */
 const MARKER_STAGE_RE = /<<<WBD:STAGE:([a-z][a-z0-9-]{0,31})>>>/gu
 const MARKER_DONE_RE = /<<<WBD:DONE>>>/u
+/**
+ * `<<<WBD:LEARN:text>>>` — the assistant judged a user message worth keeping
+ * and distilled it into one normative sentence. The plugin persists it into
+ * the project identity's rules, so learning does not depend on the model
+ * remembering to call better_dsh(op:"rule").
+ */
+const MARKER_LEARN_RE = /<<<WBD:LEARN:([^\n>](?:[^\n]*?[^\n>])?)>>>/gu
 
 /**
  * What the plugin injects when a stage marker appears. The marker names the
@@ -337,6 +344,49 @@ function commitPushSteer() {
         + 'skip silently and just confirm done. Report the commit hash and push result.',
     }],
     source: { kind: 'weline-better-dsh', form: 'notice' },
+  }
+}
+
+/** Every rule text one assistant reply distilled into LEARN markers. */
+function learnedRulesIn(text) {
+  if (typeof text !== 'string' || !text.includes('<<<WBD:LEARN:')) return []
+  const rules = []
+  for (const match of text.matchAll(MARKER_LEARN_RE)) {
+    const rule = match[1].trim()
+    if (rule.length > 0 && rule.length <= 400) rules.push(rule)
+  }
+  return rules
+}
+
+/**
+ * Persist one AI-distilled rule into the project's identity rules.
+ *
+ * The judgement already happened — the model emitted the marker — so this is
+ * mechanical: dedupe against the project file's own rules (never the global
+ * fallback, which must not be copied down), then append via writeIdentity.
+ * Learning is best-effort: a missing cwd, a broken file or a duplicate must
+ * never break the session, so every failure path returns false quietly.
+ * @returns {boolean} true when a new rule was written.
+ */
+function persistLearnedRule(session, rule) {
+  const cwd = session?.header?.cwd
+  const target = projectIdentityPath(cwd)
+  if (target === undefined || typeof rule !== 'string') return false
+  const text = rule.trim()
+  if (text.length === 0 || text.length > 400) return false
+  try {
+    let current = []
+    if (existsSync(target)) {
+      const parsed = parseIdentity(readFileSync(target, 'utf8'))
+      current = strings(parsed?.rules)
+    }
+    const seen = current.some(existing => existing === text
+      || (text.length >= 8 && existing.length >= 8 && (existing.includes(text) || text.includes(existing))))
+    if (seen) return false
+    writeIdentity(cwd, { rules: [...current, text] })
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -2346,6 +2396,7 @@ export const __internals = {
   noteSessionEvent, pendingStageReminders, commitPushSteer, assistantEventText,
   TRIAGE_MARKERS, MAX_DONE_CORRECTIONS, stageWriteAllowed, missingTriageMarkers,
   doneCorrectionSteer, unverifiedFinishSteer,
+  MARKER_LEARN_RE, learnedRulesIn, persistLearnedRule,
 }
 
 export function apply(ctx, rawConfig) {
@@ -2684,6 +2735,13 @@ export function apply(ctx, rawConfig) {
   // so stage markers are known before the next step's pre-step runs.
   ctx.on('session/event', (session, event) => {
     noteSessionEvent(session, event)
+    // LEARN markers persist immediately: the model already judged the rule
+    // worth keeping, so the plugin only has to write it down.
+    if (event?.type === 'assistant/message') {
+      for (const rule of learnedRulesIn(assistantEventText(event))) {
+        persistLearnedRule(session, rule)
+      }
+    }
   })
 
   /**
