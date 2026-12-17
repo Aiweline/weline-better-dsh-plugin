@@ -1791,7 +1791,7 @@ function runProjectInit(cwd, identity, currentExperts) {
 const CHECK_PATTERN = /(unittest|pytest|case\.py|node --check|--test|verify\.py|generalize\.py)/iu
 
 /** Paths that mark a file as a test case, so the post-write audit adds TEST-INTEGRITY. */
-const TEST_FILE_PATTERN = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:py|go|rs)$/iu
+const TEST_FILE_PATTERN = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:py|go|rs)$|(?:^|\/)test_[^/]+\.py$/iu
 
 /** Words in a report that mean something is still failing. */
 const FAILURE_MARKERS = ['报错', '失败', '不通过', '挂了', '回归失败', 'failed', 'failure', 'broken', 'regression', 'traceback', 'error:']
@@ -2790,6 +2790,7 @@ export function apply(ctx, rawConfig) {
         cancelled: cancelsWork(instruction),
         baseSeq: agent.session.seq,
         denials: 0,
+        hardDenials: 0,
         instruction,
         // A constraint the user states now has to become a rule before the turn ends;
         // this is the baseline the prompt checks the rule count against.
@@ -3431,11 +3432,9 @@ export function apply(ctx, rawConfig) {
 
       let state = turns.get(agent)
       if (state === undefined) {
-        state = { baseSeq: 0, denials: 0 }
+        state = { baseSeq: 0, denials: 0, hardDenials: 0 }
         turns.set(agent, state)
       }
-      // A gate that never yields could stall a session; after the cap, let work continue.
-      if (state.denials >= config.maxDenialsPerTurn) return decision
 
       /**
        * Refuse one call.
@@ -3443,11 +3442,23 @@ export function apply(ctx, rawConfig) {
        * A refusal is not the end of the road: the gates that a user may waive carry
        * the exact way out, so the session asks the user instead of quietly giving up
        * or inventing a workaround.
+       *
+       * Two budgets, not one: waivable gates (routing, plan, standards…) fail open
+       * after `maxDenialsPerTurn` so a stuck loop cannot stall the session, while
+       * hard gates (`waivable === false`: the file lock and the stage gate) get
+       * their own larger budget — they guard the workspace, so a routing cap must
+       * never switch them off. Both fail open eventually; neither can deadlock.
        * @param reason the refusal text.
        * @param waivable whether the user can approve past this gate.
        */
       const deny = (reason, waivable = true) => {
-        state.denials += 1
+        if (waivable) {
+          if (state.denials >= config.maxDenialsPerTurn) return decision
+          state.denials += 1
+        } else {
+          state.hardDenials = (state.hardDenials ?? 0) + 1
+          if (state.hardDenials > Math.max(config.maxDenialsPerTurn * 4, 12)) return decision
+        }
         if (!waivable) return { kind: 'deny', reason }
         const policy = config.askPolicy === 'ask'
           ? 'NEXT: ask the user whether to open this gate (one question, two options 同意 / 不同意); '
@@ -3673,7 +3684,11 @@ export function apply(ctx, rawConfig) {
 
       if (config.enforceLock && !consented && config.lockTools.has(tool)) {
         const raw = targetPath(tool, exec.arguments)
-        const key = raw === undefined ? undefined : canonicalPath(raw)
+        // Same rule as writtenNow below: a relative tool path belongs to the
+        // session's project. Resolving it against the plugin process cwd made
+        // every relative edit miss its own lock row and report "not locked".
+        const key = raw === undefined ? undefined
+          : canonicalPath(isAbsolute(raw) ? raw : join(session.header?.cwd ?? process.cwd(), raw))
         if (key !== undefined) {
           const held = readLocks(LOCK_TABLE).get(key)
           const owner = String(session.id)
