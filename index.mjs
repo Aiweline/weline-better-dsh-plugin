@@ -175,7 +175,7 @@ CODE-REVIEW: before reporting a code change done, re-read the diff and answer fi
 NO-FALLBACK-HARDCODE: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：禁止兜底硬编码 — never write fallback/hardcoded values that mask a missing abstraction, config, or dependency. When a required value is absent, fail loudly or demand configuration; do not silently degrade to a default that hides the gap. This applies to magic strings, hardcoded URLs/paths/IDs, silent catch-and-continue, and default parameters that paper over missing setup. During CODE-REVIEW, BUG-SCAN must include a check for fallback hardcoding: grep the diff for default values, magic strings, and silent catch blocks that hide missing setup.
 TEST-INTEGRITY: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：验证用例禁止自欺欺人 — never write fake or self-deceiving test cases just to make checks pass. After writing test cases, re-read them against the actual requirement: does each case assert the real expected behaviour, or does it only confirm what the code happens to do? If the test logic is wrong, fix the test design first, then continue development. A test that cannot fail when the requirement is violated is not a test.
 DEPLOY-USER: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：操作 Weline 框架部署时必须遵守框架配置的部署用户 — identify which user the framework is configured to deploy as (weline) before running any deploy command, and never run framework commands as root directly. If the current shell is root or the deploy user is unknown, stop and confirm the deploy user first.
-MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and participates in each phase. On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review, or a short custom name; the plugin then injects that phase's governing rules (test-case integrity, code review, requirement re-check) into your next step. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin then steers you to git commit and push before the turn closes. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
+MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and enforces each phase. On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review (debug and deploy also have rules), or a short custom name; the plugin injects that phase's governing rules and gates writes by it: nothing may be written before a stage is declared, and the testcase stage allows only test files. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin verifies the evidence (a check ran after the last write, the report carries the five CODE-REVIEW labels, plan steps are done) and only then steers you to git commit and push — a DONE without evidence is sent back. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
 LEARN: when the user states a standing constraint (注意 / 以后 / 禁止 / 不要 / 必须), record its distilled core in the same turn with better_dsh(op:"rule", text:"<one short line: the constraint itself>"). Never copy the whole message: keep one normative proposition, drop narrative, examples and background — when a long request ends in criticism or correction, that closing correction is the point to record. The plugin injects recorded rules into every later request, and drops what was never written down.
 REPORT: the user wants the RESULT, not the process — lead with what now works (or does not), then what it means for them and what is left to do; keep the hard evidence and one plain-language line under a marker such as "人话："/"Plain:" — a reader who is not in this codebase must understand what changed and whether it worked. Verdict last.
@@ -216,6 +216,8 @@ const STAGE_REMINDERS = {
   testcase: '阶段 testcase：TEST-INTEGRITY——写用例前先对照需求确认每条用例断言的是真实预期；写完复查用例逻辑，逻辑有问题先修用例设计再继续开发。',
   code: '阶段 code：回顾需求——写代码前确认需求点；写完整体检查有无 bug/缺陷、是否符合需求；遵守 SOLID，禁止兜底硬编码。',
   review: '阶段 review：CODE-REVIEW——汇报完成前重读 diff，逐项回答 WHY / IMPACT / BUG-SCAN / SOLID-CHECK / REQUIREMENT-FIT。',
+  debug: '阶段 debug：先读日志/复现定位根因（file:line + 复现命令）再动代码；禁止先猜后改。',
+  deploy: '阶段 deploy：DEPLOY-USER——先确认部署用户（weline）再跑框架命令，禁止 root 直跑；先整理快照再发版。',
 }
 
 /** Reminder for a stage name the table does not know: still name the phase goal. */
@@ -233,6 +235,12 @@ function stageReminder(stage) {
  * remindedStages — stages already reminded for the current user instruction,
  *   so a repeated marker does not spam the same rule every step.
  * doneSeq — seq of the newest <<<WBD:DONE>>> marker, or undefined.
+ * currentStage — the last stage marker seen, so gates can tell which phase
+ *   the work is in instead of treating every write alike.
+ * doneAttempts — how many times DONE was sent back for missing evidence;
+ *   capped so a model that cannot satisfy the checks cannot loop forever.
+ * finishSteered — the unverified-writes reminder was already spent for this
+ *   instruction, so a turn that ends without DONE is only nudged once.
  * pushSteered — the auto commit-and-push steer was already spent for this
  *   user instruction; without it a DONE marker repeated after the steer would
  *   loop the turn forever.
@@ -243,7 +251,10 @@ function markerStateFor(session) {
   const key = session?.id ?? session
   let state = markerStates.get(key)
   if (state === undefined) {
-    state = { pendingStages: new Map(), remindedStages: new Set(), doneSeq: undefined, pushSteered: false }
+    state = {
+      pendingStages: new Map(), remindedStages: new Set(), doneSeq: undefined,
+      currentStage: undefined, doneAttempts: 0, finishSteered: false, pushSteered: false,
+    }
     markerStates.set(key, state)
   }
   return state
@@ -251,7 +262,10 @@ function markerStateFor(session) {
 
 /** A new user instruction starts a fresh marker episode. */
 function resetMarkerState(session) {
-  markerStates.set(session?.id ?? session, { pendingStages: new Map(), remindedStages: new Set(), doneSeq: undefined, pushSteered: false })
+  markerStates.set(session?.id ?? session, {
+    pendingStages: new Map(), remindedStages: new Set(), doneSeq: undefined,
+    currentStage: undefined, doneAttempts: 0, finishSteered: false, pushSteered: false,
+  })
 }
 
 /** Text of one assistant/message event, or '' when it carries none. */
@@ -273,10 +287,15 @@ function noteSessionEvent(session, event) {
   const text = assistantEventText(event)
   if (!text.includes('<<<WBD:')) return
   const state = markerStateFor(session)
+  let lastStage
   for (const match of text.matchAll(MARKER_STAGE_RE)) {
     const stage = match[1]
     if (!state.pendingStages.has(stage)) state.pendingStages.set(stage, event.seq)
+    lastStage = stage
   }
+  // The last marker in the message is the phase the model says it is in now;
+  // earlier ones in the same reply are transitions it already announced.
+  if (lastStage !== undefined) state.currentStage = lastStage
   if (MARKER_DONE_RE.test(text) && (state.doneSeq === undefined || event.seq > state.doneSeq)) {
     state.doneSeq = event.seq
   }
@@ -322,6 +341,90 @@ function commitPushSteer() {
 }
 
 /**
+ * The five labels CODE-REVIEW demands in the report. DONE is only believed
+ * when the last reply actually carries them — a report without the triage is
+ * a claim, not a review.
+ */
+const TRIAGE_MARKERS = ['why', 'impact', 'bug-scan', 'solid-check', 'requirement-fit']
+
+/** How many times DONE may be sent back for missing evidence before fail-open. */
+const MAX_DONE_CORRECTIONS = 2
+
+/**
+ * Which write targets the declared stage allows.
+ *
+ * The stage flag is the phase contract: `requirement` is analysis, so nothing
+ * may be written; `testcase` may only touch test files (TEST_FILE_PATTERN);
+ * `code`, `review` and custom stages may write anything — review legitimately
+ * needs fix-up writes, and an unknown stage must not deadlock the session.
+ * @param stage currentStage from the marker state, undefined when none seen.
+ * @param paths canonical write targets about to be modified.
+ * @returns {{ ok: boolean, reason?: string }}
+ */
+function stageWriteAllowed(stage, paths) {
+  if (stage === undefined || stage === 'requirement') {
+    return {
+      ok: false,
+      reason: `Rejected: no work stage declared yet (current: ${stage ?? 'none'}). `
+        + 'Writes belong to a phase: emit <<<WBD:STAGE:testcase>>> for test files or '
+        + '<<<WBD:STAGE:code>>> for implementation on its own line, then retry the same call.',
+    }
+  }
+  if (stage === 'testcase') {
+    const offender = paths.find(path => !TEST_FILE_PATTERN.test(String(path)))
+    if (offender !== undefined) {
+      return {
+        ok: false,
+        reason: `Rejected: stage "testcase" allows only test files; ${offender} is not one. `
+          + 'Emit <<<WBD:STAGE:code>>> to leave the test phase, or write the test file instead.',
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * Which CODE-REVIEW labels the report is missing, compared lowercase.
+ * @param report last assistant text.
+ * @returns missing marker names; empty when the triage is present.
+ */
+function missingTriageMarkers(report) {
+  const text = String(report ?? '').toLowerCase()
+  return TRIAGE_MARKERS.filter(marker => !text.includes(marker))
+}
+
+/** The steer that sends a premature DONE back with its missing evidence named. */
+function doneCorrectionSteer(gaps) {
+  return {
+    role: 'user',
+    id: randomUUID(),
+    content: [{
+      type: 'text',
+      text: '[weline-better-dsh] <<<WBD:DONE>>> rejected — evidence missing: '
+        + `${gaps.join('; ')}. Do not commit yet: close each gap (re-run the check, write the `
+        + 'five-part review triage, finish the plan steps), then emit <<<WBD:DONE>>> again.',
+    }],
+    source: { kind: 'weline-better-dsh', form: 'notice' },
+  }
+}
+
+/** The one-time nudge for a turn that ends with writes no check ever verified. */
+function unverifiedFinishSteer() {
+  return {
+    role: 'user',
+    id: randomUUID(),
+    content: [{
+      type: 'text',
+      text: '[weline-better-dsh] this turn ends with files written after the last check command. '
+        + 'Run the relevant verification (test / lint / build / node --check) and quote its output, '
+        + 'or state precisely in the report why no check applies. Then end again — or emit '
+        + '<<<WBD:DONE>>> if the work is truly complete.',
+    }],
+    source: { kind: 'weline-better-dsh', form: 'notice' },
+  }
+}
+
+/**
  * Editable settings, declared as the plugin's `Config`.
  *
  * DSH renders this schema itself: `dsh-settings` reads `entry.fiber.runtime.Config`,
@@ -353,6 +456,8 @@ const CONFIG_FIELDS = {
   requireFramework: { label: 'Gate: require a prompt framework and a thinking method', default: 'on' },
   standardDomains: { label: 'Disciplines that must have a recorded standard', default: ['frontend', 'design', 'ui', 'backend', 'framework'] },
   requirePlan: { label: 'Gate: require understanding and a plan', default: 'on' },
+  stageGate: { label: 'Gate: writes require a declared stage; testcase allows only test files', default: 'on' },
+  verifyDone: { label: 'Gate: DONE marker needs verification + review evidence before commit', default: 'on' },
   enforceLock: { label: 'Gate: require a file lock before writing', default: 'on' },
   requireDigest: { label: 'Report stale file digests in the prompt', default: 'on' },
   lockStaleHours: { label: 'A lock this old counts as left behind by an interrupted session', default: 12, natural: true },
@@ -373,7 +478,7 @@ const CONFIG_FIELDS = {
 /** The gate switches, spelled as strings so DSH's native form can edit them. */
 const GATE_KEYS = [
   'requireIdentity', 'requireExperts', 'requireDomain', 'requireStandards', 'requireFramework',
-  'requirePlan', 'enforceLock', 'requireDigest', 'yieldToPlanMode',
+  'requirePlan', 'stageGate', 'verifyDone', 'enforceLock', 'requireDigest', 'yieldToPlanMode',
   'promptEngineering',
 ]
 
@@ -558,6 +663,8 @@ function resolveConfig(raw) {
     requireFramework: flag(settings.requireFramework),
     standardDomains: new Set(strings(settings.standardDomains).map(item => item.toLowerCase())),
     requirePlan: flag(settings.requirePlan),
+    stageGate: flag(settings.stageGate),
+    verifyDone: flag(settings.verifyDone),
     enforceLock: flag(settings.enforceLock),
     requireDigest: flag(settings.requireDigest),
     lockStaleHours: count(settings.lockStaleHours, 12, 1),
@@ -1563,7 +1670,7 @@ function insideRoots(path, roots) {
 
 /** How the gates group in the panel and in the project file. */
 const GATE_GROUPS = {
-  process: ['requireIdentity', 'requireExperts', 'strongMode', 'requireDomain', 'requireStandards', 'requireFramework', 'requirePlan'],
+  process: ['requireIdentity', 'requireExperts', 'strongMode', 'requireDomain', 'requireStandards', 'requireFramework', 'requirePlan', 'stageGate', 'verifyDone'],
   quality: ['debugFirst', 'tdd', 'finishFix', 'requireUrls', 'requireDigest'],
   safety: ['enforceLock', 'scopeGuard'],
   manner: ['inferIntent', 'askPolicy', 'challenge', 'carryOver', 'archDoc', 'yieldToPlanMode'],
@@ -2237,6 +2344,8 @@ export const __internals = {
   checkUpdate, applyUpdate, runGit, UPDATE_ROUTE, PLUGIN_DIR,
   MARKER_STAGE_RE, MARKER_DONE_RE, STAGE_REMINDERS, stageReminder, markerStateFor, resetMarkerState,
   noteSessionEvent, pendingStageReminders, commitPushSteer, assistantEventText,
+  TRIAGE_MARKERS, MAX_DONE_CORRECTIONS, stageWriteAllowed, missingTriageMarkers,
+  doneCorrectionSteer, unverifiedFinishSteer,
 }
 
 export function apply(ctx, rawConfig) {
@@ -2425,6 +2534,12 @@ export function apply(ctx, rawConfig) {
           .join(', ')
         if (menu.length > 0) parts.push(`CATALOGUE (pick what the instruction needs): ${menu}`)
       }
+      // The phase flag the stage gate enforces: writes are refused until a
+      // stage marker names the phase, so the model sees the flag it controls.
+      const currentStage = markerStateFor(session).currentStage
+      if (currentStage !== undefined) {
+        parts.push(`STAGE: ${currentStage} — writes are gated by this phase (requirement: none, testcase: test files only, code/review/custom: any).`)
+      }
       // Only the standards that govern what this instruction declared: a project
       // accumulates rules over time, and re-sending all of them would cost tokens
       // on every request for work that does not touch them.
@@ -2571,12 +2686,72 @@ export function apply(ctx, rawConfig) {
     noteSessionEvent(session, event)
   })
 
-  // DONE marker -> commit-and-push steer. turn-stopping runs while the turn is
-  // still open, so steering here keeps it alive for exactly one more step; the
-  // pushSteered flag makes a repeated DONE marker a no-op instead of a loop.
+  /**
+   * Evidence a DONE claim owes before the commit steer fires.
+   *
+   * Returns the named gaps, empty when the claim is believable. Only turns
+   * that actually wrote files are judged: a pure question has nothing to
+   * verify, and its DONE still flows to the harmless commit steer.
+   */
+  function doneGaps(agent) {
+    const gaps = []
+    const progress = progressByAgent.get(agent)
+    const touched = touchedByAgent.get(agent)
+    const wrote = (progress?.lastWrite ?? 0) > 0 || (touched?.size ?? 0) > 0
+    if (!wrote) return gaps
+    if (progress !== undefined && progress.lastWrite > 0 && progress.lastCheck < progress.lastWrite) {
+      gaps.push('verification: files were written after the last check command — run it again and quote the output')
+    }
+    // The report being judged is the DONE reply itself: everything said so
+    // far this turn, same window the ask-policy gate reads.
+    const report = lastAssistantText(agent.session, agent.session.seq)
+    const missing = missingTriageMarkers(report)
+    if (missing.length > 0) {
+      gaps.push(`review: report is missing the CODE-REVIEW labels ${missing.join(', ')}`)
+    }
+    const todos = readTodos(projections, agent.session)
+    const open = (todos ?? []).filter(todo => todo.status !== 'completed')
+    if (open.length > 0) {
+      gaps.push(`plan: ${open.length} step(s) still not completed`)
+    }
+    return gaps
+  }
+
+  // DONE marker -> verified commit-and-push steer. turn-stopping runs while the
+  // turn is still open, so steering here keeps it alive; the marker state makes
+  // a repeated DONE a no-op instead of a loop. DONE is a claim, not proof: the
+  // plugin re-checks verification, triage and plan evidence and sends the claim
+  // back (bounded by MAX_DONE_CORRECTIONS) before it believes it. A turn that
+  // ends with no DONE but unverified writes gets one reminder — the same
+  // evidence rule applies whether or not the model remembered the marker.
   ctx.on('agent/turn-stopping', ({ agent }) => {
-    const state = markerStates.get(agent.session?.id ?? agent.session)
-    if (state === undefined || state.doneSeq === undefined || state.pushSteered) return
+    const config = live()
+    const session = agent.session
+    const state = markerStates.get(session?.id ?? session)
+    if (state === undefined) return
+    // A cancelled instruction or an active plan mode owns the ending; steering
+    // either would fight the user or the plan-mode contract.
+    if (turns.get(agent)?.cancelled === true) return
+    if (config.yieldToPlanMode && projections !== undefined && planModeActive(projections, session)) return
+
+    if (state.doneSeq === undefined) {
+      if (!config.verifyDone || state.finishSteered) return
+      const progress = progressByAgent.get(agent)
+      if (progress === undefined || progress.lastWrite === 0 || progress.lastCheck >= progress.lastWrite) return
+      state.finishSteered = true
+      agent.steer(unverifiedFinishSteer())
+      return
+    }
+    if (state.pushSteered) return
+
+    const gaps = config.verifyDone ? doneGaps(agent) : []
+    if (gaps.length > 0 && state.doneAttempts < MAX_DONE_CORRECTIONS) {
+      state.doneAttempts += 1
+      agent.steer(doneCorrectionSteer(gaps))
+      return
+    }
+    // Evidence satisfied — or the correction budget is spent: fail open like
+    // every other cap in this plugin rather than deadlock the session.
     state.pushSteered = true
     agent.steer(commitPushSteer())
   })
@@ -3356,6 +3531,14 @@ export function apply(ctx, rawConfig) {
           // A relative path belongs to the session's project, not to the harness
           // process: resolving against process.cwd() put it in the wrong tree.
           .map(path => canonicalPath(isAbsolute(path) ? path : join(session.header?.cwd ?? process.cwd(), path)))
+      // Stage gate: the marker flags decide which phase may write. This runs
+      // before progress/touched record the call, so a denied write is never
+      // counted as work that happened.
+      if (config.stageGate && !consented && writtenNow.length > 0) {
+        const markerState = markerStates.get(session.id)
+        const verdict = stageWriteAllowed(markerState?.currentStage, writtenNow)
+        if (!verdict.ok) return deny(verdict.reason, false)
+      }
       // A turn-local tick, not the session sequence: a fresh session starts at 0, so
       // seq cannot tell "after the write" from "before it".
       const progress = progressByAgent.get(agent) ?? { tick: 0, lastWrite: 0, lastCheck: 0 }

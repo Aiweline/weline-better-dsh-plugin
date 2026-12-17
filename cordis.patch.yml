@@ -100,6 +100,12 @@
           - backend
           - framework
         requirePlan: 'on'
+        # Phase control: writes need a declared stage marker first, and the
+        # testcase stage may only touch test files.
+        stageGate: 'on'
+        # DONE is a claim: the commit steer fires only after verification,
+        # review-triage and plan evidence check out.
+        verifyDone: 'on'
         enforceLock: 'on'
         # Name stale file digests and the route shortcut in the prompt. Turning
         # this off keeps the stored routes/digests working, only the reminder goes.
