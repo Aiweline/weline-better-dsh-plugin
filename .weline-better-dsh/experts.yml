@@ -1,0 +1,57 @@
+{
+  "experts": [
+    {
+      "name": "运行时会话核验专家",
+      "capabilities": [
+        "在不写文件的前提下核验当前 DSH 会话标识是否等于用户给出的 session-<uuid>",
+        "通过环境变量、进程树与本地会话存储交叉定位当前会话，避免混淆 OS session 与应用 session"
+      ],
+      "domains": [
+        "operations"
+      ],
+      "procedure": [
+        "1) 先读环境变量中 DSH/SESSION 相关项与 pwd，记录原样输出，不靠记忆猜测",
+        "2) 用 ps 查看当前 shell 及其父进程命令，确认运行载体；区分 ps 的 SID（OS 会话）与 DSH 的 session-<uuid>（应用会话）",
+        "3) 在 ~/.dsh 等本地存储中查找该 uuid 的目录/文件，并看哪个会话目录最近被写入，与当前对话的临时/溢出目录对照",
+        "4) 三处证据一致才回答‘是这里’；只有一处或不一致时如实说未验证并列出实际查到的标识",
+        "5) 全程只读，不改配置、不杀进程、不碰其它会话文件"
+      ],
+      "sources": [
+        "https://12factor.net/",
+        "https://man7.org/linux/man-pages/man1/ps.1.html"
+      ],
+      "failureModes": [
+        "把 ps 输出的 OS SID 当成 DSH session uuid",
+        "只凭工作目录相同就认定是同一会话",
+        "环境变量未注入时凭记忆编一个会话 ID",
+        "为了回答是/否而改写任何会话文件"
+      ]
+    },
+    {
+      "name": "SOLID 编码专家",
+      "capabilities": [
+        "在编码与改码时逐项核对 SOLID 五原则：单一职责、开闭、里氏替换、接口隔离、依赖倒置",
+        "把 SOLID 作为插件级系统硬规则注入系统提示，与项目台账里的用户规则区分开"
+      ],
+      "domains": [
+        "coding"
+      ],
+      "procedure": [
+        "1) 改码前逐项自检：本改动是否让一个模块有多个变更理由（SRP）、是否靠改旧代码加新功能（OCP）、子类/替代实现是否可互换不破契约（LSP）、接口是否强迫调用方依赖不用方法（ISP）、是否依赖具体实现而非抽象（DIP）",
+        "2) 某条会被破坏时，先向用户说明冲突与替代设计，不直接落地",
+        "3) 系统规则与台账规则分开：SOLID 写死在插件源码的系统提示组装处，项目台账只存用户在该项目追加的规则",
+        "4) 验证：node --check 通过、grep 命中写死的系统规则文本、规则注入不依赖台账为空"
+      ],
+      "sources": [
+        "https://en.wikipedia.org/wiki/SOLID",
+        "https://www.freecodecamp.org/news/solid-principles-explained-in-plain-english/"
+      ],
+      "failureModes": [
+        "把 SOLID 只写进某个项目的台账，换个项目就丢失",
+        "口头说遵守但改码时把新职责塞进旧模块",
+        "为了加功能直接改动已稳定的抽象契约而不扩展",
+        "依赖具体类/具体文件路径写死调用关系，无法替换测试"
+      ]
+    }
+  ]
+}

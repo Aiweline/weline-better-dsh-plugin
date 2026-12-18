@@ -1,0 +1,49 @@
+{
+  "categories": [
+    {
+      "name": "coding",
+      "uses": 25,
+      "frameworks": {
+        "RTF": 17,
+        "CRISPE": 8
+      },
+      "thinking": {
+        "CoT": 25
+      },
+      "experts": [
+        "SOLID 编码专家",
+        "运行时会话核验专家",
+        "交互式配置界面设计专家"
+      ],
+      "lastAt": "2026-12-18T09:24:20.500Z"
+    },
+    {
+      "name": "frontend",
+      "uses": 1,
+      "frameworks": {
+        "RTF": 1
+      },
+      "thinking": {
+        "CoT": 1
+      },
+      "experts": [
+        "交互式配置界面设计专家"
+      ],
+      "lastAt": "2026-12-16T11:52:38.254Z"
+    },
+    {
+      "name": "operations",
+      "uses": 3,
+      "frameworks": {
+        "RTF": 3
+      },
+      "thinking": {
+        "CoT": 3
+      },
+      "experts": [
+        "运行时会话核验专家"
+      ],
+      "lastAt": "2026-12-16T11:16:23.315Z"
+    }
+  ]
+}

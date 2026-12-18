@@ -236,7 +236,7 @@ const STAGE_REMINDERS = {
   testcase: '阶段 testcase：TEST-INTEGRITY——写用例前先对照需求确认每条用例断言的是真实预期；写完复查用例逻辑，逻辑有问题先修用例设计再继续开发。',
   code: '阶段 code：回顾需求——写代码前确认需求点；写完整体检查有无 bug/缺陷、是否符合需求；遵守 SOLID，禁止兜底硬编码。',
   review: '阶段 review：CODE-REVIEW——汇报完成前重读 diff，逐项回答 WHY / IMPACT / BUG-SCAN / SOLID-CHECK / REQUIREMENT-FIT。',
-  debug: '阶段 debug：先读日志/复现定位根因（file:line + 复现命令）再动代码；禁止先猜后改。',
+  debug: '阶段 debug：链式定位：锚症状（报错原文+日志首现行+首现时间）再读码；沿链反向逐跳判「输入好输出坏？」，首分叉点即根因候选，超两层二分；窗口±60行，禁整读全扫顺读；台账记真/假/未验证，连错两次回锚；三件套（file:line+复现+观测值）齐才谈修复。',
   deploy: '阶段 deploy：DEPLOY-USER——先确认部署用户（weline）再跑框架命令，禁止 root 直跑；先整理快照再发版。',
   accept: '阶段 accept：需求验收——携带原始需求与 split 细节清单，扫描本次改动（git diff / touched 文件），逐条核对每个细节是否有对应实现并标 covered/missing；有 missing 先补再 <<<WBD:DONE>>>。',
 }
@@ -3817,8 +3817,10 @@ export function apply(ctx, rawConfig) {
           const said = (state.rootCauseSeen ?? '') + '\n' + lastAssistantText(session, session.seq)
           if (!statesRootCause(said)) {
             return deny('Rejected: this looks like a fault, and nothing yet names its cause with evidence. '
-              + 'Read the log first and quote the first occurrence with file:line, reproduce it, then say which '
-              + 'branch is wrong and why. A patch written before that is a guess. Then retry the same call.')
+              + 'Read the log first and quote the first occurrence with file:line, reproduce it, then walk the '
+              + 'shortest chain backwards from the symptom to the earliest divergent hop — the first node whose '
+              + 'input is good but output is bad — and say which branch is wrong and why. '
+              + 'A patch written before that is a guess. Then retry the same call.')
           }
         }
       }
