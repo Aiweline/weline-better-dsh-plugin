@@ -41,4 +41,10 @@ weline-better-dsh 是一个 DSH 宿主插件（cordis bundle），在宿主进�
 
 - 2026-12-18: 初版。登记两项进行中的架构变更：
   1. **调试方法论升级**（提示注入层）：`STAGE_REMINDERS.debug` 与 `debugFirst` 拒绝文案升级为链式根因定位七步（症状锚点→最短链→反向切片→二分→小窗口→假设台账→复现收口），替代原先一句式提醒。原因：用户要求插件按业界链式定位法执行根因分析；只改注入文本，门控检测逻辑不变。
-  2. **跨会话感知与消息机制**（跨会话状态层，规划中）：新增 presence 注册表（谁在改什么/在做什么）、架构改动按项目相关性通知、跨会话@（better_dsh 工具 op 或标记触发 + steer 投递 + 离线黑板）。原因：用户要求会话间信息共享与相互@，且无关项目不通知。本条目随实施推进更新。
+  2. **跨会话感知与消息机制**（跨会话状态层，已实施）：`presence.mjs` 独立纯逻辑模块承载黑板/邮箱/相关性/格式化，`index.mjs` 只做事件接线。机制：
+     - presence 注册表：`~/.dsh/better-dsh-shared/presence/<sessionId>.json` 每会话一文件无竞争，turn 开始时自动登记 任务摘要+持锁（filelock 锁表既有机制，不重写）。
+     - 感知注入：pre-step 决策追加紧凑"在场实况"（≤600 字符），内容哈希不变不重复注入；无同项目会话时返回 null 零开销。
+     - 架构改动通知：双通道检测——工具写 ARCHITECTURE.md（post-execute，bash 需退出码 0 证据）+ 设置面板 POST（webServer 路由直挂）；事件落 `events.jsonl`，在线会话 `agent.inject` 收件箱、离线进 `mail/<sessionId>.jsonl` 邮箱（store-and-forward），下次 pre-step 补投并标记已读。
+     - 相互@：better_dsh 新增 op `sessions/presence/notify/mail/events`；notify 在线投递或入邮箱，返回送达回执。
+     - 相关性边界：`sameProject` = cwd 相同或嵌套（含 `/a/bc` 前缀诱骗防护）；无关项目零通知——"信息要共享到用到的人"。
+     - 开关：`crossSession`（总开关）与 `presenceInject`（感知注入）两个 volatile 配置项，面板可关。

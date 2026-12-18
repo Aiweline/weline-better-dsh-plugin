@@ -94,6 +94,8 @@ window.__ModuleLoader__.load({
         'gate.enforceLock': 'Enforce the shared file lock',
         'gate.requireDigest': 'Report stale digests and the route shortcut',
         'gate.yieldToPlanMode': 'Stand down while plan mode is active',
+        'gate.crossSession': 'Cross-session presence, architecture notices and mail',
+        'gate.presenceInject': 'Inject who-is-doing-what awareness when a sibling session is active',
         'num.minUnderstandingChars': 'Minimum understanding length',
         'num.maxDenialsPerTurn': 'Maximum denials per turn',
         'num.minSources': 'Sources an expert must cite',
@@ -195,6 +197,8 @@ window.__ModuleLoader__.load({
         'gate.enforceLock': '强制全局文件锁',
         'gate.requireDigest': '提示过期摘要与路线捷径',
         'gate.yieldToPlanMode': '计划模式下自动让位',
+        'gate.crossSession': '跨会话在场感知、架构通知与信件',
+        'gate.presenceInject': '同项目会话活动时注入“谁在做什么”实况',
         'num.minUnderstandingChars': '理解段落最少字数',
         'num.maxDenialsPerTurn': '单轮最多拒绝次数',
         'num.minSources': '专家必须引用的来源数',
@@ -249,6 +253,8 @@ window.__ModuleLoader__.load({
       'enforceLock',
       'requireDigest',
       'yieldToPlanMode',
+      'crossSession',
+      'presenceInject',
     ]
     /**
      * Tunable metrics, staged as text and committed as numbers. `ratio` fields are

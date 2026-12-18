@@ -30,8 +30,9 @@ import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { canon, sameProject, shortId, truncate, createSharedStore, formatAwareness } from './presence.mjs'
 
 /**
  * The schema library DSH ships with, loaded from the running bundle.
@@ -140,7 +141,7 @@ const DEFAULT_GUARDED = [
 const DEFAULT_LOCK_TOOLS = ['edit', 'write', 'apply_patch']
 
 /** Build identity of this file, so a stale process is visible instead of silent. */
-const BUILD = '2026-11-18.1'
+const BUILD = '2026-12-18.1'
 
 /** The only tool callable while the identity gate is closed. */
 const IDENTITY_TOOL = 'better_dsh'
@@ -582,6 +583,8 @@ const CONFIG_FIELDS = {
   stageGate: { label: 'Gate: writes require a declared stage; testcase allows only test files', default: 'on' },
   verifyDone: { label: 'Gate: DONE marker needs verification + review evidence before commit', default: 'on' },
   enforceLock: { label: 'Gate: require a file lock before writing', default: 'on' },
+  crossSession: { label: 'Cross-session presence, architecture notices and mail between sessions of one project', default: 'on' },
+  presenceInject: { label: 'Inject who-is-doing-what awareness into the prompt when a sibling session is active', default: 'on' },
   requireDigest: { label: 'Report stale file digests in the prompt', default: 'on' },
   lockStaleHours: { label: 'A lock this old counts as left behind by an interrupted session', default: 12, natural: true },
   yieldToPlanMode: { label: 'Stand down while plan mode is active', default: 'on' },
@@ -791,6 +794,8 @@ function resolveConfig(raw) {
     stageGate: flag(settings.stageGate),
     verifyDone: flag(settings.verifyDone),
     enforceLock: flag(settings.enforceLock),
+    crossSession: flag(settings.crossSession),
+    presenceInject: flag(settings.presenceInject),
     requireDigest: flag(settings.requireDigest),
     lockStaleHours: count(settings.lockStaleHours, 12, 1),
     minUnderstandingChars: count(settings.minUnderstandingChars, 0, 0),
@@ -2593,6 +2598,64 @@ export const __internals = {
   statesFeedback, FEEDBACK_MARKERS, normalizeExamples,
 }
 
+/**
+ * Cross-session shared store: presence files, architecture events and per-session
+ * mailboxes. One instance per host process — the plugin row composes at the root,
+ * so every session's listeners reach this same object. The root follows DSH_HOME
+ * like the lock table; it is a rendezvous point, not a fallback value.
+ */
+const SHARED_ROOT = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'better-dsh-shared')
+const sharedStore = createSharedStore({ root: SHARED_ROOT })
+/** Agents service captured when available; undefined in a profile without it. */
+let agentsService
+/** Awareness text last injected per session id, so unchanged blocks are not re-sent. */
+const lastAwarenessBySession = new Map()
+
+/**
+ * Deliver a cross-session note to one session: inbox-inject when the agent is
+ * live (it lands at the next step boundary, never interrupting a running turn),
+ * append to the file mailbox otherwise — that is the store-and-forward path for
+ * archived or not-yet-created sessions. Errors fall through to the mailbox:
+ * a note that cannot be injected is not lost.
+ */
+function deliverNote(sessionId, note) {
+  const target = agentsService?.get(sessionId)
+  let injected = false
+  if (target !== undefined && typeof target.inject === 'function') {
+    try {
+      target.inject(note)
+      injected = true
+    } catch {
+      injected = false
+    }
+  }
+  if (!injected) sharedStore.appendMail(sessionId, note)
+  return injected ? 'injected' : 'mailed'
+}
+
+/**
+ * Broadcast one architecture-change note to every relevant sibling session:
+ * same project (cwd identical or nested), never the author, never unrelated
+ * projects — "无关的就别通知" enforced by the sameProject boundary.
+ */
+function broadcastArchNote(selfSessionId, cwd, task) {
+  const event = { project: cwd, sessionId: selfSessionId, task, kind: 'arch', ts: Date.now() }
+  sharedStore.appendEvent(event)
+  const note = {
+    from: selfSessionId, fromTask: task, cwd, ts: event.ts,
+    text: `架构改动通知：${shortId(selfSessionId)}（${truncate(task, 60)}）更新了 ARCHITECTURE.md`
+      + '。若你的改动触及同一架构面，先读该文件最新条目再继续；可用 better_dsh op:"events" 查看。',
+    kind: 'arch',
+  }
+  const delivered = []
+  for (const record of sharedStore.readPresenceAll()) {
+    if (record.sessionId === selfSessionId) continue
+    if (!sameProject(record.cwd, cwd)) continue
+    delivered.push({ sessionId: record.sessionId, via: deliverNote(record.sessionId, note) })
+  }
+  return delivered
+}
+
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   /**
@@ -3099,17 +3162,78 @@ export function apply(ctx, rawConfig) {
         rulesAtStart: (identityAtStart?.rules ?? []).length,
         examplesAtStart: (identityAtStart?.examples ?? []).length,
       })
+      // Cross-session presence: a new instruction rewrites this session's record —
+      // who is here, in which project, doing what, holding which locks. The record
+      // is one file per session, so concurrent writers never contend.
+      if (config.crossSession) {
+        try {
+          sharedStore.writePresence({
+            sessionId: agent.session.id,
+            cwd: agent.session.header?.cwd,
+            task: truncate(instruction.replace(/\s+/gu, ' ').trim(), 80),
+            locks: heldBy(LOCK_TABLE, String(agent.session.id)).map(path => basename(path)),
+            ts: Date.now(),
+          })
+        } catch (error) {
+          // Presence is best-effort: a store failure must never break the agent,
+          // but it is not silent either — the console carries the evidence.
+          console.error('weline-better-dsh: presence write failed:', error)
+        }
+      }
     }
     const decision = await next()
     // Stage markers the assistant emitted since the last step become reminder
     // messages on this step, so each phase's rules arrive when the phase starts.
     if (decision?.kind === 'enter' && Array.isArray(decision.messages)) {
+      const extras = []
       const reminders = pendingStageReminders(agent.session)
-      if (reminders.length > 0) {
-        return { ...decision, messages: [...decision.messages, ...reminders] }
+      if (reminders.length > 0) extras.push(...reminders)
+      // Cross-session layer, appended to the same decision: unread mail first
+      // (someone explicitly asked for this session's attention), then the compact
+      // awareness block — only when its content changed since the last injection,
+      // so a quiet neighbourhood costs zero tokens.
+      if (config.crossSession) {
+        const mail = sharedStore.readMail(agent.session.id)
+        if (mail.length > 0) {
+          const lines = mail.map(note =>
+            `跨会话消息@${shortId(note.from)}（${truncate(note.fromTask ?? '', 40)}）：${note.text}`)
+          extras.push({
+            role: 'user', id: `cross-mail-${Date.now()}`,
+            content: [{ type: 'text', text: lines.join('\n') }],
+            source: { kind: 'user' },
+          })
+          sharedStore.markMailRead(agent.session.id)
+        }
+        if (config.presenceInject) {
+          const awareness = formatAwareness({
+            records: sharedStore.readPresenceAll(),
+            events: sharedStore.readEvents({ project: agent.session.header?.cwd }),
+            selfId: agent.session.id,
+            selfCwd: agent.session.header?.cwd,
+            maxChars: 600,
+          })
+          if (awareness !== null && lastAwarenessBySession.get(agent.session.id) !== awareness) {
+            lastAwarenessBySession.set(agent.session.id, awareness)
+            extras.push({
+              role: 'user', id: `cross-awareness-${Date.now()}`,
+              content: [{ type: 'text', text: awareness }],
+              source: { kind: 'user' },
+            })
+          }
+        }
+      }
+      if (extras.length > 0) {
+        return { ...decision, messages: [...decision.messages, ...extras] }
       }
     }
     return decision
+  })
+
+  // Cross-session delivery needs the live-agent registry: presence records say who
+  // exists, `agents.get` says who is reachable right now. Optional — without it
+  // every note takes the store-and-forward mailbox path.
+  ctx.inject(['agents'], (scoped) => {
+    agentsService = scoped.agents
   })
 
   // DSH command surface: `/init` runs the same routine as the tool op, so a project can
@@ -3148,7 +3272,12 @@ export function apply(ctx, rawConfig) {
         + 'op:"match" finds routes already walked for a similar requirement (do this BEFORE exploring), '
         + 'op:"route" records the steps + pitfalls that actually solved a requirement, '
         + 'op:"digest" reads or writes a one-line summary per file bound to its content hash, '
-        + 'op:"prune" drops digests whose file was deleted.',
+        + 'op:"prune" drops digests whose file was deleted. '
+        + 'Cross-session ops: op:"sessions" lists same-project live sessions (who is doing what, which locks); '
+        + 'op:"presence" updates this session\'s status line (text = what you are doing); '
+        + 'op:"notify" sends a message to a session (target = session id, or empty for every same-project session) '
+        + '— live sessions get it in their inbox, offline ones by store-and-forward mail; '
+        + 'op:"mail" reads this session\'s cross-session inbox; op:"events" lists architecture-change events for this project.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3156,8 +3285,12 @@ export function apply(ctx, rawConfig) {
         properties: {
           op: {
             type: 'string',
-            enum: ['init', 'domain', 'standard', 'approval', 'show', 'identity', 'rule', 'example', 'expert', 'library', 'import', 'match', 'route', 'digest', 'prune'],
-            description: 'domain | standard | show | identity | rule | example | expert | library | import | match | route | digest | prune.',
+            enum: ['init', 'domain', 'standard', 'approval', 'show', 'identity', 'rule', 'example', 'expert', 'library', 'import', 'match', 'route', 'digest', 'prune', 'sessions', 'presence', 'notify', 'mail', 'events'],
+            description: 'domain | standard | show | identity | rule | example | expert | library | import | match | route | digest | prune | sessions | presence | notify | mail | events.',
+          },
+          target: {
+            type: 'string',
+            description: 'op:"notify": the session id to message; empty targets every same-project session.',
           },
           domains: {
             type: 'array', items: { type: 'string' },
@@ -3303,6 +3436,10 @@ export function apply(ctx, rawConfig) {
                 },
               },
             },
+            data: {
+              type: 'object',
+              description: 'op:"sessions"/"notify"/"mail"/"events"/"presence": the cross-session payload.',
+            },
           },
         },
         render: (_args, value) => {
@@ -3333,6 +3470,7 @@ export function apply(ctx, rawConfig) {
           for (const digest of value.digests ?? []) {
             lines.push(`${digest.state.toUpperCase()} ${digest.path}${digest.summary ? ` — ${digest.summary}` : ''}`)
           }
+          if (value.data !== undefined) lines.push(JSON.stringify(value.data))
           return [{ type: 'text', text: lines.join('\n') }]
         },
       },
@@ -3706,6 +3844,74 @@ export function apply(ctx, rawConfig) {
           }
         }
 
+        // Cross-session ops share one guard: the feature switched off answers
+        // honestly instead of pretending to work.
+        if (['sessions', 'presence', 'notify', 'mail', 'events'].includes(op)) {
+          const blank = { identity: '', experts: [], rules: [], path: '' }
+          if (!config.crossSession) {
+            return { ...blank, data: { error: 'crossSession is switched off in the plugin settings' } }
+          }
+          const selfId = exec.agent?.session.id
+
+          if (op === 'sessions') {
+            const peers = sharedStore.readPresenceAll()
+              .filter(record => sameProject(record.cwd, cwd))
+              .map(record => ({
+                sessionId: record.sessionId,
+                short: shortId(record.sessionId),
+                task: record.task,
+                locks: record.locks ?? [],
+                self: record.sessionId === selfId,
+                live: agentsService?.get(record.sessionId) !== undefined,
+              }))
+            return { ...blank, data: { sessions: peers } }
+          }
+
+          if (op === 'presence') {
+            if (typeof args.text !== 'string' || args.text.trim().length === 0) {
+              return { ...blank, data: { error: 'op:"presence" needs text — the one line describing what you are doing' } }
+            }
+            sharedStore.writePresence({
+              sessionId: selfId,
+              cwd,
+              task: truncate(args.text.replace(/\s+/gu, ' ').trim(), 80),
+              locks: heldBy(LOCK_TABLE, String(selfId)).map(path => basename(path)),
+              ts: Date.now(),
+            })
+            return { ...blank, data: { ok: true, task: truncate(args.text.trim(), 80) } }
+          }
+
+          if (op === 'notify') {
+            if (typeof args.text !== 'string' || args.text.trim().length === 0) {
+              return { ...blank, data: { error: 'op:"notify" needs text — the message to deliver' } }
+            }
+            const note = {
+              from: selfId,
+              fromTask: truncate(turns.get(exec.agent)?.instruction ?? '', 60),
+              cwd, ts: Date.now(), text: args.text.trim(), kind: 'mention',
+            }
+            const targets = typeof args.target === 'string' && args.target.trim().length > 0
+              ? sharedStore.readPresenceAll().filter(record => record.sessionId === args.target.trim()
+                || record.sessionId.endsWith(args.target.trim()))
+              : sharedStore.readPresenceAll().filter(record => record.sessionId !== selfId && sameProject(record.cwd, cwd))
+            if (targets.length === 0) {
+              return { ...blank, data: { delivered: [], error: 'no matching session — check op:"sessions" for who is present' } }
+            }
+            const delivered = targets.map(record => ({ sessionId: record.sessionId, via: deliverNote(record.sessionId, note) }))
+            return { ...blank, data: { delivered } }
+          }
+
+          if (op === 'mail') {
+            const unread = sharedStore.readMail(selfId)
+            if (unread.length > 0) sharedStore.markMailRead(selfId)
+            return { ...blank, data: { unread } }
+          }
+
+          if (op === 'events') {
+            return { ...blank, data: { events: sharedStore.readEvents({ project: cwd }) } }
+          }
+        }
+
         if (op === 'prune') {
           const { removed, remaining } = pruneDigests(cwd)
           return {
@@ -4071,6 +4277,32 @@ export function apply(ctx, rawConfig) {
       if (decision.kind !== 'accept') return decision
       if (result.isError !== false) return decision
       const tool = exec.name
+
+      // Architecture-change broadcast: a successful write of ARCHITECTURE.md —
+      // through a file tool or a bash redirect — notifies the sibling sessions
+      // of the same project. Success is judged by evidence: file tools reaching
+      // this point accepted without error; bash must have printed a zero exit
+      // code for the write command, otherwise nothing is claimed.
+      const turnState = turns.get(exec.agent)
+      if (config.crossSession && turnState?.archBroadcast !== true) {
+        const cwd = exec.agent?.session.header?.cwd
+        let wroteArch = false
+        if (DEFAULT_LOCK_TOOLS.includes(tool)) {
+          const target = targetPath(tool, exec.arguments)
+          wroteArch = typeof target === 'string' && basename(target) === ARCH_FILE
+        } else if (tool === 'bash') {
+          const hitArch = bashWriteTargets(String(exec.arguments?.command ?? ''), cwd)
+            .some(path => basename(path) === ARCH_FILE)
+          const exitZero = /\[exit code: 0\]|exit=0|exit code: 0/.test(String(result?.content?.map?.(block => block?.text ?? '').join('') ?? ''))
+          wroteArch = hitArch && exitZero
+        }
+        if (wroteArch && typeof cwd === 'string') {
+          // One notice per turn: a document saved in pieces does not spam siblings.
+          if (turnState !== undefined) turnState.archBroadcast = true
+          broadcastArchNote(exec.agent.session.id, cwd, truncate(turnState?.instruction ?? '', 80))
+        }
+      }
+
       // Only file-writing tools owe the audit; reads and bash stay untouched.
       if (!DEFAULT_LOCK_TOOLS.includes(tool)) return decision
       const target = targetPath(tool, exec.arguments)
@@ -4164,6 +4396,13 @@ export function apply(ctx, rawConfig) {
           const temporary = `${target}.${process.pid}.tmp`
           writeFileSync(temporary, content.endsWith('\n') ? content : `${content}\n`, 'utf8')
           renameSync(temporary, target)
+          // The panel writes ARCHITECTURE.md outside any tool call, so the
+          // post-execute detector never sees it: broadcast from here directly.
+          // There is no session behind a panel save; the note is authored as the
+          // settings panel, and sibling sessions still learn what changed.
+          if (config.crossSession) {
+            broadcastArchNote('settings-panel', requestedCwd, '设置面板保存了架构文档')
+          }
           return new Response(JSON.stringify({ ok: true, path: target }),
             { headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
         })()
