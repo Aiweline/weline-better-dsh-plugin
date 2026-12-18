@@ -179,6 +179,7 @@ DEPLOY-USER: 死规则，写死在插件系统规则（CORE_RULES）里，不属
 EVIDENCE-TRUTH: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：结论必须分三档 — verified（附命令原文 + exit code + 输出原文片段）、inferred（写明依据与缺哪一环）、unverified（明说不知道与下一步命令）；unverified 不计入完成数。数字取不到写 n/a 或 blocked，禁止估算、禁止四舍五入冒充实测、禁止用记忆或旧报告冒充本轮实测——每轮必须重新取数并记录时间。工具失败记 blocked 并附原始错误串，不用常识或行业通例顶替。
 NO-DISCARD: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：禁止用 checkout/restore/clean/stash 等丢弃未提交改动——工作区可能有其他会话的在制品；确需回退先备份再动手，并在报告里说明动了什么。
 COMMIT-SCOPE: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：git commit 只包含本次任务实际改动的文件，禁止 git add -A 裹挟无关改动；push 前检查 origin 独有 commit，存在他人/他会话的提交时先说明再决定 rebase 或照常推送。
+NO-COPY: 死规则，写死在插件系统规则（CORE_RULES）里，不属于任何项目台账，任何项目无条件注入：禁止会话私自创建项目副本——不开 git worktree、不 clone 项目、不用 cp/rsync/ditto 把项目目录复制到别处开发；所有功能代码必须落在当前会话工作区的开发分支里，否则功能散落在影子副本中、开发分支空空如也。用户明确要求新建副本时除外（先记录 approval 再动手）。
 MARKERS: plugin-level protocol, unconditional for every project. The plugin watches your replies for markers and enforces each phase. PIPELINE for any instruction that changes files: first emit <<<WBD:STAGE:split>>> — decompose the requirement into a numbered detail list, self-check it for omissions and defects, present it and wait for the user's confirmation; only after the user confirms emit <<<WBD:CONFIRM>>> on its own line, then record the confirmed plan with todo_write (atomic independent items may run in parallel; mark each completed as it finishes). On its own line write <<<WBD:STAGE:name>>> when you ENTER a work phase — use requirement, testcase, code or review (debug and deploy also have rules), or a short custom name; the plugin injects that phase's governing rules and gates writes by it: nothing may be written before a stage is declared, code/testcase writes are refused until <<<WBD:CONFIRM>>> was emitted, and the testcase stage allows only test files. Before <<<WBD:DONE>>> run <<<WBD:STAGE:accept>>>: carry the original requirement and the split list, scan the diff, and verify every detail is covered. When you believe ALL work for the user's instruction is complete — written, checked, reviewed — end the reply with a final line containing only <<<WBD:DONE>>>; the plugin verifies the evidence (a check ran after the last write, the report carries the five CODE-REVIEW labels, plan steps are done, an accept pass was declared) and only then steers you to git commit and push — a DONE without evidence is sent back. Never emit <<<WBD:DONE>>> while work remains, a check failed, or you are waiting on the user.
 LOCK: before edit/write/apply_patch run filelock.py lock --owner <sessionId>; release when done. A file another owner holds is not yours to write. If another session holds it, the plugin registers it in this session waiting locks: move on to other work, recheck only when that edit step comes up, and block-wait only when nothing else can proceed without it.
 LEARN: self-learning is judged by you, not by keywords — no marker list decides what counts. Whenever you judge that the user's message carries a durable constraint, a correction of your behaviour, or a standing preference — however it is phrased, including a closing criticism at the end of a long request — emit a line <<<WBD:LEARN:one short normative sentence>>> where the text is the distilled rule itself, not a copy of the message. The plugin persists every LEARN marker into the project's rules, which are injected into every later request, so a rule that only lives in the transcript is lost. Skip one-off requests and anything an existing rule already covers. When a tool call fits better, better_dsh(op:"rule") still works; do not emit both for the same rule. Praise or criticism of an approach is a pattern, not a rule: record the distilled line with better_dsh(op:"example", kind:"positive" for what worked or "negative" for what to avoid, text:"<one short line>", tags:["<domains it applies to>"]); tagged examples are injected into later requirement analysis when the declared domains match, untagged ones always are.
@@ -567,6 +568,7 @@ const CONFIG_FIELDS = {
   requireUrls: { label: 'A change to frontend or route files must report the URLs it affects', default: 'on' },
   debugFirst: { label: 'A bug report must be diagnosed to a root cause before any write', default: 'on' },
   scopeGuard: { label: 'A write outside the project must be raised before it happens', default: 'on' },
+  noCopy: { label: 'Gate: a session may not fork the project into a worktree or directory copy', default: 'on' },
   carryOver: { label: 'An interruption amends the work in flight; only an explicit stop cancels it', default: 'on' },
   archDoc: { label: 'An architecture change must update ARCHITECTURE.md with a diagram and a dated entry', default: 'on' },
   finishFix: { label: 'A change must fix what it broke and re-verify before the report', default: 'on' },
@@ -774,6 +776,7 @@ function resolveConfig(raw) {
     requireUrls: flag(settings.requireUrls),
     debugFirst: flag(settings.debugFirst),
     scopeGuard: flag(settings.scopeGuard),
+    noCopy: flag(settings.noCopy),
     carryOver: flag(settings.carryOver),
     archDoc: flag(settings.archDoc),
     finishFix: flag(settings.finishFix),
@@ -1815,11 +1818,40 @@ function insideRoots(path, roots) {
   return roots.some(root => path === root || path.startsWith(`${root}/`))
 }
 
+const GIT_WORKTREE_ADD_RE = /\bgit\s+(?:-C\s+\S+\s+)?worktree\s+add\b/u
+const GIT_CLONE_RE = /\bgit\s+(?:-C\s+\S+\s+)?clone\b/u
+const RECURSIVE_COPY_RE = /\b(?:cp\s+(?:-\S*[rR]\S*|--recursive)|rsync|ditto)\b/u
+
+/**
+ * Whether a bash command forks the project into a second working copy: a
+ * `git worktree add`, a clone of the project, or a recursive cp/rsync/ditto
+ * whose source resolves into the project root. Worktree-add always counts;
+ * clones and directory copies count only when a source token is the project
+ * root, a path under it, or '.' run from the root — so cloning a dependency
+ * or copying a single file stays allowed.
+ * @param command the bash command line.
+ * @param cwd the session project root.
+ * @param workdir the command's working directory, when the call sets one.
+ */
+function createsProjectCopy(command, cwd, workdir) {
+  if (typeof command !== 'string' || command.trim().length === 0) return false
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return false
+  if (GIT_WORKTREE_ADD_RE.test(command)) return true
+  const root = canonicalPath(cwd)
+  const base = typeof workdir === 'string' && isAbsolute(workdir) ? canonicalPath(workdir) : root
+  const tokens = command.split(/\s+/).map(token => token.replace(/^['"]+|['"]+$/g, ''))
+  const sourcesRoot = tokens.some(token => token === root || token === `${root}/`
+    || token.startsWith(`${root}/`)
+    || ((token === '.' || token === './') && base === root))
+  if (!sourcesRoot) return false
+  return GIT_CLONE_RE.test(command) || RECURSIVE_COPY_RE.test(command)
+}
+
 /** How the gates group in the panel and in the project file. */
 const GATE_GROUPS = {
   process: ['requireIdentity', 'requireExperts', 'strongMode', 'requireDomain', 'requireStandards', 'requireFramework', 'requirePlan', 'stageGate', 'verifyDone'],
   quality: ['debugFirst', 'tdd', 'finishFix', 'requireUrls', 'requireDigest'],
-  safety: ['enforceLock', 'scopeGuard'],
+  safety: ['enforceLock', 'scopeGuard', 'noCopy'],
   manner: ['inferIntent', 'askPolicy', 'challenge', 'carryOver', 'archDoc', 'yieldToPlanMode'],
 }
 
@@ -2548,6 +2580,7 @@ export const __internals = {
   hasCheckStep, CHECK_MARKERS, isHighRiskInstruction, statesInsistence, lastAssistantText, CHALLENGE_MARKERS,
   asksQuestion, statesSelfCheck, SELF_CHECK_MARKERS, isDeliverySensitive, namesUrl, staleLocks, heldBy, noteWaiting, pruneWaiting,
   isBugInstruction, statesRootCause, intentGaps, INTENT_GROUPS, allowedRoots, insideRoots, cancelsWork, CANCEL_MARKERS,
+  createsProjectCopy,
   isArchitectureWork, architectureGap, ARCH_FILE, GATE_GROUPS, readProjectGates, withProjectGates, PROJECT_GATES, admitsFailure, CHECK_PATTERN,
   checkUpdate, applyUpdate, runGit, UPDATE_ROUTE, PLUGIN_DIR,
   MARKER_STAGE_RE, MARKER_DONE_RE, STAGE_REMINDERS, stageReminder, markerStateFor, resetMarkerState,
@@ -3879,6 +3912,18 @@ export function apply(ctx, rawConfig) {
             + 'if the user already said to go ahead — record it with better_dsh(op:"approval", text:"<their words>", '
             + 'scope:"all", minutes:30), then retry the same call.')
         }
+      }
+
+      // NO-COPY: forking the project into a worktree, clone or directory copy
+      // scatters the feature away from the branch under review — the dev
+      // branch ends up empty while the real code sits in a shadow copy.
+      if (config.noCopy && !consented && tool === 'bash'
+        && createsProjectCopy(exec.arguments?.command, session.header?.cwd, exec.arguments?.workdir)) {
+        return deny('Rejected: this command forks the project into a second working copy '
+          + '(worktree/clone/directory copy). All feature code must land in this session\'s '
+          + 'workspace and branch — a shadow copy leaves the dev branch empty. If the user '
+          + 'explicitly asked for a copy, record it with better_dsh(op:"approval", '
+          + 'text:"<their words>", scope:"all", minutes:30), then retry the same call.')
       }
 
       // A read-only command needs no plan and no declaration: locating a line or
