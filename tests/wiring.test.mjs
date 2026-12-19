@@ -185,7 +185,10 @@ test('接线: 写 ARCHITECTURE.md 成功后 events.jsonl 追加架构事件', as
   const preStep = preStepOf(listeners)
   const postExecute = postExecuteOf(listeners)
   await preStep({ agent: selfAgent, messages: [{ source: { kind: 'user' }, content: '架构改动：新增跨会话层' }] }, async () => ({ kind: 'enter', messages: [] }))
-  const eventsBefore = store.readEvents({ project: CWD }).length
+  // readEvents 默认只回看最近 20 条，而共享文件跨测试运行积累——
+  // 计数恒等式在文件超窗后永假（已实证的测试设计错误）。断言改为
+  // 语义正确的版本：写前不存在本会话未出现过的新事件，写后最后一条必须是我。
+  const idsBefore = new Set(store.readEvents({ project: CWD, limit: 1000 }).map(event => `${event.sessionId}:${event.ts}`))
   const exec = {
     name: 'write',
     arguments: { file_path: join(CWD, 'ARCHITECTURE.md'), content: 'x' },
@@ -193,9 +196,9 @@ test('接线: 写 ARCHITECTURE.md 成功后 events.jsonl 追加架构事件', as
   }
   const result = { isError: false, content: [{ type: 'text', text: 'written' }] }
   await postExecute(exec, result, async () => ({ kind: 'accept', content: result.content }))
-  const events = store.readEvents({ project: CWD })
-  assert.equal(events.length, eventsBefore + 1, '架构事件必须追加——同项目必须有记录')
-  assert.equal(events[events.length - 1].sessionId, SELF)
+  const events = store.readEvents({ project: CWD, limit: 1000 })
+  assert.equal(events[events.length - 1]?.sessionId, SELF, `架构事件必须追加且最后一条是本会话，实际：${JSON.stringify(events[events.length - 1])}`)
+  assert.ok(!idsBefore.has(`${SELF}:${events[events.length - 1]?.ts}`), '追加的必须是新事件而非既有行的重读')
 })
 
 test('接线: 系统提示按可变性分层——半稳定块不被易变块插队，首块保持逐字节稳定', async () => {
@@ -271,4 +274,129 @@ test('接线: 上一轮零写入+移交措辞+工作意图目标，新一轮的�
   const decision = await preStep({ agent, messages: [{ source: { kind: 'user' }, content: '查得怎么样了' }] }, async () => ({ kind: 'enter', messages: [] }))
   const text = (decision.messages ?? []).map(m => (m.content?.[0]?.text) ?? '').join('\n')
   assert.ok(text.includes('不得再次移交'), `零进展移交后目标块必须带绑定语，实际：${text.slice(0, 260)}`)
+})
+
+/**
+ * DONE 验尸测试的形状：模拟一轮真实工作，前置必须全套喂入——
+ * 这是宿主门链的真实形状，不是测试投机：
+ *   1) 助手先宣布根因（工作指令含"修复"触发 debugFirst 门）
+ *   2) 助手宣布 <<<WBD:STAGE:split>>> → <<<WBD:CONFIRM>>> → <<<WBD:STAGE:code>>>
+ *   3) 写目标用真实 filelock 协议锁住（owner=测试会话 id），测后释放
+ *   4) pre-execute 的放行 kind 是 'allow'（post-execute 才是 'accept'）
+ * 防自欺校验：三个测试互为对照——造假报告必须被驳回，真实证据必须放行，
+ * 词不达意的报告必须被判目标偷换；若实现全部放行或全部驳回，必有一个测试红。
+ */
+import { execSync } from 'node:child_process'
+
+function doneEpisode(events, steers, suffix) {
+  const id = `session-testdone-0000-0000-0000-0000000000${suffix}`
+  return {
+    id,
+    session: {
+      id, header: { cwd: CWD }, seq: 5,
+      snapshotEvents: (from, to) => events.slice(from ?? 0, to ?? events.length),
+    },
+    steer: (note) => steers.push(note),
+  }
+}
+
+/** 工作会话的前置事件：根因声明 + 标记序列，让 debugFirst/stage/confirm 门全部满足。 */
+function workPreambleEvents() {
+  return [{
+    type: 'assistant/message', seq: 1,
+    data: { message: { content: [{ type: 'text', text: '根因：日志显示 exit code 1 是因为断言错误。<<<WBD:STAGE:split>>>' }] } },
+  }, {
+    type: 'assistant/message', seq: 2,
+    data: { message: { content: [{ type: 'text', text: '用户确认了拆分。<<<WBD:CONFIRM>>>' }] } },
+  }, {
+    type: 'assistant/message', seq: 3,
+    data: { message: { content: [{ type: 'text', text: '<<<WBD:STAGE:code>>>' }] } },
+  }]
+}
+
+function lockForTest(file, owner) {
+  execSync(`python3 ~/.dsh/bin/filelock.py lock ${file} --owner ${owner}`, { stdio: 'pipe' })
+}
+function unlockForTest(file, owner) {
+  try { execSync(`python3 ~/.dsh/bin/filelock.py release ${file} --owner ${owner}`, { stdio: 'pipe' }) } catch { /* best-effort */ }
+}
+
+async function runDoneEpisode({ instruction, reportText, checkOutput, suffix }) {
+  const steers = []
+  const events = [...workPreambleEvents()]
+  const agent = doneEpisode(events, steers, suffix)
+  const { ctx, listeners } = fakeCtx()
+  apply(ctx, {})
+  const preStep = preStepOf(listeners)
+  const preExec = preExecuteOf(listeners)
+  const postExec = postExecuteOf(listeners)
+  const sessionEvent = listeners.find(l => l.event === 'session/event')?.handler
+  const turnStop = turnStopOf(listeners)
+  const target = join(CWD, 'x.js')
+  lockForTest(target, agent.id)
+  try {
+    // 指令先行，标记事件随后——新指令会重置 marker 账本与拆分确认流，
+    // 抢先喂入会被清空（真实会话的形状：工作是宣布出来的，不是预先存在的）。
+    await preStep({ agent, messages: [{ source: { kind: 'user' }, content: instruction }] }, async () => ({ kind: 'enter', messages: [] }))
+    for (const ev of events) sessionEvent?.(agent.session, ev)
+    const writeDecision = await preExec({ agent, name: 'write', arguments: { file_path: target } }, async () => ({ kind: 'allow' }))
+    assert.equal(writeDecision?.kind, 'allow', `写必须被门链放行（测试前置未满足即测试设计错误），实际：${JSON.stringify(writeDecision).slice(0, 240)}`)
+    await postExec({ agent, name: 'write', arguments: { file_path: target } }, { isError: false, content: [{ type: 'text', text: 'written' }] }, async () => ({ kind: 'accept', content: [{ type: 'text', text: 'written' }] }))
+    await preExec({ agent, name: 'bash', arguments: { command: 'node --test tests/' } }, async () => ({ kind: 'allow' }))
+    await postExec({ agent, name: 'bash', arguments: { command: 'node --test tests/' } }, { isError: false, content: [{ type: 'text', text: checkOutput }] }, async () => ({ kind: 'accept', content: [{ type: 'text', text: checkOutput }] }))
+    const doneEvent = { type: 'assistant/message', seq: 6, data: { message: { content: [{ type: 'text', text: reportText }] } } }
+    events.push(doneEvent)
+    sessionEvent?.(agent.session, doneEvent)
+    turnStop({ agent })
+  } finally {
+    unlockForTest(target, agent.id)
+  }
+  return steers
+}
+
+function turnStopOf(listeners) {
+  const hit = listeners.find(l => l.event === 'agent/turn-stopping')
+  assert.ok(hit, 'apply() 必须注册 agent/turn-stopping 监听器')
+  return hit.handler
+}
+
+function preExecuteOf(listeners) {
+  const hit = listeners.find(l => l.event === 'tools/pre-execute')
+  assert.ok(hit, 'apply() 必须注册 tools/pre-execute 监听器')
+  return hit.handler
+}
+
+test('接线: DONE 报告声称 pass 39 但真实输出 pass 12——DONE 被驳回并指名造假声明', async () => {
+  const steers = await runDoneEpisode({
+    instruction: '完成核验并报告真实结果',
+    reportText: '<<<WBD:STAGE:accept>>> 验收完毕。WHY IMPACT BUG-SCAN SOLID-CHECK REQUIREMENT-FIT 全写过。测试通过 pass 39 / fail 0。<<<WBD:DONE>>>',
+    checkOutput: 'ℹ pass 12\nℹ fail 3',
+    suffix: '14',
+  })
+  const correction = steers.find(note => (note.content?.[0]?.text ?? '').includes('rejected'))
+  assert.ok(correction, '数字对不上的 DONE 必须被驳回')
+  assert.ok(correction.content[0].text.includes('pass'), `驳回必须指名造假的 pass 声明，实际：${correction.content[0].text.slice(0, 300)}`)
+})
+
+test('接线: DONE 报告声称 pass 12 且真实输出就是 pass 12——不驳回，走向提交 steer', async () => {
+  const steers = await runDoneEpisode({
+    instruction: '完成核验并如实报告测试结果',
+    reportText: '<<<WBD:STAGE:accept>>> 验收完毕。WHY IMPACT BUG-SCAN SOLID-CHECK REQUIREMENT-FIT 全写过。核验完成，如实报告：测试通过 pass 12 / fail 3。<<<WBD:DONE>>>',
+    checkOutput: 'ℹ pass 12\nℹ fail 3',
+    suffix: '15',
+  })
+  const correction = steers.find(note => (note.content?.[0]?.text ?? '').includes('rejected'))
+  assert.ok(!correction, `真实证据的 DONE 不得驳回，实际驳回：${correction?.content?.[0]?.text?.slice(0, 200)}`)
+})
+
+test('接线: 报告词不达意与目标零重合——DONE 被驳回判目标偷换', async () => {
+  const steers = await runDoneEpisode({
+    instruction: '把防扭曲检测写进插件完成核验机制',
+    reportText: '<<<WBD:STAGE:accept>>> WHY IMPACT BUG-SCAN SOLID-CHECK REQUIREMENT-FIT。今天去公园散步晒太阳喂鸽子喝咖啡看报纸聊天回家做饭洗碗拖地睡觉。<<<WBD:DONE>>>',
+    checkOutput: 'ok',
+    suffix: '16',
+  })
+  const correction = steers.find(note => (note.content?.[0]?.text ?? '').includes('rejected'))
+  assert.ok(correction, '与目标零重合的报告必须被驳回')
+  assert.ok(/扭曲|偷换|覆盖/.test(correction.content[0].text), `驳回必须指名目标偷换，实际：${correction.content[0].text.slice(0, 300)}`)
 })

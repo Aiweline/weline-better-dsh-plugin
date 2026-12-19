@@ -145,7 +145,7 @@ export function formatPlanCarry({ instruction, todos, maxInstructionChars, enfor
   if (goal.length === 0) return null
   const cap = typeof maxInstructionChars === 'number' && maxInstructionChars > 0 ? maxInstructionChars : 120
   const clipped = goal.length > cap ? `${goal.slice(0, cap)}…` : goal
-  const lines = [`当前目标（未达成前保持）：${clipped}`]
+  const lines = [`当前目标（未达成前保持，不得替换、缩小或偷换）：${clipped}`]
   const list = Array.isArray(todos) ? todos.filter(item => item && typeof item.content === 'string') : []
   if (list.length > 0) {
     const done = list.filter(item => item.status === 'completed').length

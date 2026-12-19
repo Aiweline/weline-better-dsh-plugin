@@ -97,6 +97,8 @@ window.__ModuleLoader__.load({
         'gate.crossSession': 'Cross-session presence, architecture notices and mail',
         'gate.presenceInject': 'Inject who-is-doing-what awareness when a sibling session is active',
         'gate.planCarry': 'Carry the objective and plan progress at the tail so the session cannot drift',
+        'gate.truthAudit': 'Audit DONE reports: evidence claims must match real executions, objective coverage must hold',
+
         'num.minUnderstandingChars': 'Minimum understanding length',
         'num.maxDenialsPerTurn': 'Maximum denials per turn',
         'num.minSources': 'Sources an expert must cite',
@@ -107,6 +109,7 @@ window.__ModuleLoader__.load({
         'num.tagWeight': 'Share of a route score taken by tags',
         'num.staleReportLimit': 'Stale digests named per prompt',
         'num.planCarrySteps': 'Re-inject the objective every N steps (attention refresh)',
+        'num.driftMinCoverage': 'Objective coverage below which DONE counts as goal substitution (0-1)',
         taggedRoutes: 'Tagged routes',
         tagWeightNow: 'Tag weight',
         reportMetrics: 'Report knobs',
@@ -202,6 +205,8 @@ window.__ModuleLoader__.load({
         'gate.crossSession': '跨会话在场感知、架构通知与信件',
         'gate.presenceInject': '同项目会话活动时注入“谁在做什么”实况',
         'gate.planCarry': '在消息流尾部携带目标与计划进度，防止会话漂移',
+        'gate.truthAudit': '验尸 DONE 报告：证据声明必须对得上真实执行、目标覆盖率必须达标',
+
         'num.minUnderstandingChars': '理解段落最少字数',
         'num.maxDenialsPerTurn': '单轮最多拒绝次数',
         'num.minSources': '专家必须引用的来源数',
@@ -212,6 +217,7 @@ window.__ModuleLoader__.load({
         'num.tagWeight': '标签在路线评分中的占比',
         'num.staleReportLimit': '每次提示最多列出的过期摘要数',
         'num.planCarrySteps': '每隔多少步重注一次目标块（注意力保鲜）',
+        'num.driftMinCoverage': '目标覆盖率低于此值即判偷换目标（0-1）',
         taggedRoutes: '带标签路线',
         tagWeightNow: '标签权重',
         reportMetrics: '报告参数',
@@ -260,6 +266,7 @@ window.__ModuleLoader__.load({
       'crossSession',
       'presenceInject',
       'planCarry',
+      'truthAudit',
     ]
     /**
      * Tunable metrics, staged as text and committed as numbers. `ratio` fields are
@@ -275,6 +282,7 @@ window.__ModuleLoader__.load({
       ['routeHintMin', 'ratio'],
       ['tagWeight', 'ratio'],
       ['planCarrySteps', 'int'],
+      ['driftMinCoverage', 'ratio'],
     ]
     /** Knobs that only affect what the prompt reports, so they live with the report. */
     const REPORT_METRICS = [['staleReportLimit', 'int']]

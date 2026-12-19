@@ -34,6 +34,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { canon, sameProject, shortId, truncate, createSharedStore, formatAwareness } from './presence.mjs'
 import { stripHeredocBodies, scanWriteTargets, organizePromptParts, formatPlanCarry, decidePlanInjection, isStalledHandoff } from './promptorg.mjs'
+import { parseExecutions, extractClaims, auditClaims, detectDistortion } from './veritas.mjs'
 
 /**
  * The schema library DSH ships with, loaded from the running bundle.
@@ -142,7 +143,7 @@ const DEFAULT_GUARDED = [
 const DEFAULT_LOCK_TOOLS = ['edit', 'write', 'apply_patch']
 
 /** Build identity of this file, so a stale process is visible instead of silent. */
-const BUILD = '2026-12-18.1'
+const BUILD = '2026-12-19.1'
 
 /** The only tool callable while the identity gate is closed. */
 const IDENTITY_TOOL = 'better_dsh'
@@ -587,6 +588,8 @@ const CONFIG_FIELDS = {
   crossSession: { label: 'Cross-session presence, architecture notices and mail between sessions of one project', default: 'on' },
   planCarry: { label: 'Carry the objective and plan progress as a tail injection so the session cannot drift', default: 'on' },
   planCarrySteps: { label: 'Re-inject the objective every N steps even when unchanged (attention refresh)', default: 4, natural: true },
+  truthAudit: { label: 'Audit DONE reports: evidence claims must match real executions, objective coverage must hold', default: 'on' },
+  driftMinCoverage: { label: 'Objective-to-report coverage below which DONE counts as goal substitution (0-1)', default: 0.1 },
   presenceInject: { label: 'Inject who-is-doing-what awareness into the prompt when a sibling session is active', default: 'on' },
   requireDigest: { label: 'Report stale file digests in the prompt', default: 'on' },
   lockStaleHours: { label: 'A lock this old counts as left behind by an interrupted session', default: 12, natural: true },
@@ -800,6 +803,8 @@ function resolveConfig(raw) {
     crossSession: flag(settings.crossSession),
     planCarry: flag(settings.planCarry),
     planCarrySteps: count(settings.planCarrySteps, 4, 0),
+    truthAudit: flag(settings.truthAudit),
+    driftMinCoverage: ratio(settings.driftMinCoverage, 0.1),
     presenceInject: flag(settings.presenceInject),
     requireDigest: flag(settings.requireDigest),
     lockStaleHours: count(settings.lockStaleHours, 12, 1),
@@ -2600,6 +2605,12 @@ let agentsService
 const lastAwarenessBySession = new Map()
 /** Plan-carry injection state per session: the block last sent and steps since it. */
 const planCarryBySession = new Map()
+/**
+ * 本轮亲眼所见的 bash 执行（命令+退出码+输出快照），每 agent 一条。
+ * DONE 报告的"证据"必须与这里的真实执行交叉比对——跨轮证据不算数，
+ * 完成声明必须本轮亲证。新指令到达时清空，与 progress 记账同生命周期。
+ */
+const executionsByAgent = new WeakMap()
 
 /**
  * Deliver a cross-session note to one session: inbox-inject when the agent is
@@ -3047,6 +3058,29 @@ export function apply(ctx, rawConfig) {
     if (open.length > 0) {
       gaps.push(`plan: ${open.length} step(s) still not completed`)
     }
+    // Truth audit — the two frauds the DONE claim can commit:
+    //   1) fabricated evidence: the report claims pass counts / exit zeros /
+    //      command results that this instruction never really executed. The
+    //      ledger holds only what post-execute actually saw, so a claim with
+    //      no backing is a lie by construction, not by inference.
+    //   2) goal substitution: the objective drifted into something easier and
+    //      the report completes the substituted goal. Mechanically visible as
+    //      near-zero vocabulary coverage between the original instruction and
+    //      the report — conservative threshold, short instructions exempt.
+    const configNow = live()
+    if (configNow.truthAudit) {
+      const execs = executionsByAgent.get(agent) ?? []
+      const findings = auditClaims(extractClaims(report), execs)
+      for (const finding of findings.slice(0, 3)) {
+        gaps.push(`truth: ${finding}——补上真实执行（跑一遍并贴真实输出），或删掉这句虚假声称`)
+      }
+      const instruction = turns.get(agent)?.instruction ?? turns.get(agent)?.carry?.instruction ?? ''
+      if (instruction.length > 0 && report.length > 0
+        && detectDistortion({ instruction, reportText: report, minCoverage: configNow.driftMinCoverage })) {
+        gaps.push(`truth: 报告与原始目标词汇覆盖率低于 ${configNow.driftMinCoverage}，疑似目标被偷换——`
+          + `目标是「${truncate(instruction, 60)}」，报告说的却不是这件事。回到原目标重做，或向用户如实说明目标未达成`)
+      }
+    }
     // Acceptance pass: the DONE claim owes a stage:accept declaration in this
     // instruction — the requirement carried back over the diff, every split
     // detail checked for coverage. pendingStages counts too: a marker emitted
@@ -3138,6 +3172,9 @@ export function apply(ctx, rawConfig) {
       // report was a verification. Carry it over, then start counting again.
       const previousProgress = progressByAgent.get(agent) ?? { lastWrite: 0, lastCheck: 0 }
       progressByAgent.set(agent, { lastWrite: 0, lastCheck: 0 })
+      // The execution evidence ledger follows the same lifecycle: proof must be
+      // this instruction's own, or a stale green run could corroborate a lie.
+      executionsByAgent.delete(agent)
       // Hand the previous turn's written files to this turn's prompt, then start fresh.
       const previousTouched = [...(touchedByAgent.get(agent) ?? [])]
       touchedByAgent.set(agent, new Set())
@@ -4314,8 +4351,24 @@ export function apply(ctx, rawConfig) {
     scoped.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
       if (decision.kind !== 'accept') return decision
-      if (result.isError !== false) return decision
       const tool = exec.name
+
+      // Execution evidence ledger: every bash execution is recorded here BEFORE
+      // the error filter — a failed run is still the truth, and the audit needs it
+      // exactly when a report later claims success that never happened. Skipping
+      // error results would let a fabricated claim pass as "no evidence either way".
+      if (tool === 'bash' && exec.agent !== undefined) {
+        const resultText = String(result?.content?.map?.(block => block?.text ?? '').join('\n') ?? '')
+        const parsed = parseExecutions([{ name: 'bash', arguments: exec.arguments, resultText }])
+        if (parsed.length > 0) {
+          const ledger = executionsByAgent.get(exec.agent) ?? []
+          if (ledger.length < 200) ledger.push(parsed[0])
+          else ledger.splice(0, ledger.length - 199, parsed[0])
+          executionsByAgent.set(exec.agent, ledger)
+        }
+      }
+
+      if (result.isError !== false) return decision
 
       // Architecture-change broadcast: a successful write of ARCHITECTURE.md —
       // through a file tool or a bash redirect — notifies the sibling sessions
