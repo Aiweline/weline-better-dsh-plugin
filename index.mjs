@@ -35,6 +35,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { canon, sameProject, shortId, truncate, createSharedStore, formatAwareness } from './presence.mjs'
 import { stripHeredocBodies, scanWriteTargets, organizePromptParts, formatPlanCarry, decidePlanInjection, isStalledHandoff } from './promptorg.mjs'
 import { parseExecutions, extractClaims, auditClaims, detectDistortion } from './veritas.mjs'
+import { probeUpdateRepo, pullUpdateRepo, decideScan, decideNotice, formatUpdateNotice } from './updatecheck.mjs'
 
 /**
  * The schema library DSH ships with, loaded from the running bundle.
@@ -143,7 +144,7 @@ const DEFAULT_GUARDED = [
 const DEFAULT_LOCK_TOOLS = ['edit', 'write', 'apply_patch']
 
 /** Build identity of this file, so a stale process is visible instead of silent. */
-const BUILD = '2026-12-19.1'
+const BUILD = '2026-12-19.2'
 
 /** The only tool callable while the identity gate is closed. */
 const IDENTITY_TOOL = 'better_dsh'
@@ -590,6 +591,8 @@ const CONFIG_FIELDS = {
   planCarrySteps: { label: 'Re-inject the objective every N steps even when unchanged (attention refresh)', default: 4, natural: true },
   truthAudit: { label: 'Audit DONE reports: evidence claims must match real executions, objective coverage must hold', default: 'on' },
   driftMinCoverage: { label: 'Objective-to-report coverage below which DONE counts as goal substitution (0-1)', default: 0.1 },
+  updateScan: { label: 'Proactively check for plugin updates in the background and nudge the session when one exists', default: 'on' },
+  updateScanHours: { label: 'Hours between background update checks (throttle)', default: 6, natural: true },
   presenceInject: { label: 'Inject who-is-doing-what awareness into the prompt when a sibling session is active', default: 'on' },
   requireDigest: { label: 'Report stale file digests in the prompt', default: 'on' },
   lockStaleHours: { label: 'A lock this old counts as left behind by an interrupted session', default: 12, natural: true },
@@ -805,6 +808,8 @@ function resolveConfig(raw) {
     planCarrySteps: count(settings.planCarrySteps, 4, 0),
     truthAudit: flag(settings.truthAudit),
     driftMinCoverage: ratio(settings.driftMinCoverage, 0.1),
+    updateScan: flag(settings.updateScan),
+    updateScanHours: count(settings.updateScanHours, 6, 1),
     presenceInject: flag(settings.presenceInject),
     requireDigest: flag(settings.requireDigest),
     lockStaleHours: count(settings.lockStaleHours, 12, 1),
@@ -2488,72 +2493,39 @@ function runGit(args, timeoutMs = 30_000) {
 }
 
 /**
- * Compare this plugin's directory with its GitHub remote. Read-only: fetch moves
- * the remote refs, nothing in the working tree. A failed fetch still reports the
- * local state, with the reason in `error`.
- * @returns {Promise<object>} current/latest SHAs, behind/ahead counts, tags, dirty flag.
+ * Compare this plugin's directory with its GitHub remote. Read-only. Thin adapter:
+ * the probing logic lives in updatecheck.mjs where fixture repos can test it offline;
+ * this shell only injects PLUGIN_DIR and BUILD. `fresh=false` skips the fetch —
+ * the post-pull recheck must not pay a second network round trip, which is what
+ * used to push the POST endpoint past the client's patience and surface as the
+ * panel's "无法连接更新接口".
  */
-async function checkUpdate() {
-  const state = {
-    dir: PLUGIN_DIR, build: BUILD, isRepo: false, remote: '', branch: '',
-    current: '', latest: '', behind: 0, ahead: 0, dirty: false,
-    latestTag: '', nearestTag: '', error: '',
-  }
-  const inside = await runGit(['rev-parse', '--is-inside-work-tree'])
-  if (inside.code !== 0 || inside.stdout.trim() !== 'true') {
-    state.error = inside.spawnError === 'ENOENT' ? 'git executable not found' : 'not a git repository'
-    return state
-  }
-  state.isRepo = true
-  const remote = await runGit(['remote', 'get-url', 'origin'])
-  state.remote = remote.code === 0 ? remote.stdout.trim() : ''
-  const fetched = await runGit(['fetch', '--tags', '--quiet', 'origin'], 60_000)
-  if (fetched.code !== 0 && fetched.stderr.trim().length > 0) state.error = `fetch failed: ${fetched.stderr.trim().slice(0, 200)}`
-  const branch = await runGit(['symbolic-ref', '--short', 'HEAD'])
-  state.branch = branch.code === 0 ? branch.stdout.trim() : ''
-  const head = await runGit(['rev-parse', 'HEAD'])
-  state.current = head.code === 0 ? head.stdout.trim() : ''
-  let target = state.branch || 'main'
-  const headRef = await runGit(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
-  if (headRef.code === 0) target = headRef.stdout.trim().replace(/^origin\//u, '')
-  const remoteHead = await runGit(['rev-parse', `origin/${target}`])
-  state.latest = remoteHead.code === 0 ? remoteHead.stdout.trim() : ''
-  if (state.latest !== '') {
-    const behind = await runGit(['rev-list', '--count', `HEAD..origin/${target}`])
-    state.behind = behind.code === 0 ? Number(behind.stdout.trim()) || 0 : 0
-    const ahead = await runGit(['rev-list', '--count', `origin/${target}..HEAD`])
-    state.ahead = ahead.code === 0 ? Number(ahead.stdout.trim()) || 0 : 0
-  }
-  const status = await runGit(['status', '--porcelain'])
-  state.dirty = status.code === 0 && status.stdout.trim().length > 0
-  const tags = await runGit(['tag', '--sort=-creatordate'])
-  state.latestTag = tags.code === 0 ? (tags.stdout.trim().split('\n')[0] ?? '') : ''
-  const describe = await runGit(['describe', '--tags', '--always'])
-  state.nearestTag = describe.code === 0 ? describe.stdout.trim() : ''
-  return state
+async function checkUpdate({ fresh = true } = {}) {
+  return probeUpdateRepo(PLUGIN_DIR, { fetch: fresh, build: BUILD })
 }
 
 /**
- * The user's explicit choice to update: a fast-forward pull of the plugin's own
- * directory. Anything else — dirty tree, local commits, no remote, nothing behind —
- * is refused with the reason instead of being forced.
+ * The user's explicit choice to update: exactly one network exchange. The pre-check
+ * fetches; the pull fast-forwards; the recheck reads local refs only — three git
+ * operations, one of them networked, instead of the old five with three networked.
+ * Anything else — dirty tree, local commits, no remote, nothing behind — is refused
+ * with the reason instead of being forced.
  * @returns {Promise<object>} ok flag, git output, and the state after the attempt.
  */
 async function applyUpdate() {
-  const before = await checkUpdate()
+  const before = await checkUpdate({ fresh: true })
   if (!before.isRepo) return { ok: false, error: before.error || 'not a git repository', output: '', state: before }
   if (before.dirty) return { ok: false, error: 'working tree has uncommitted changes; commit or stash them first', output: '', state: before }
   if (before.behind <= 0) return { ok: false, error: 'already up to date with the remote', output: '', state: before }
   if (before.ahead > 0) return { ok: false, error: `local has ${before.ahead} unpushed commit(s); push or reset them first`, output: '', state: before }
-  const pulled = await runGit(['pull', '--ff-only'], 120_000)
-  const after = await checkUpdate()
-  const output = `${pulled.stdout}${pulled.stderr}`.slice(0, 2000)
+  const pulled = await pullUpdateRepo(PLUGIN_DIR)
+  const after = await checkUpdate({ fresh: false })
   return {
-    ok: pulled.code === 0,
-    error: pulled.code === 0 ? '' : (pulled.stderr.trim() || pulled.stdout.trim() || `git pull exited ${pulled.code}`).slice(0, 400),
-    output,
+    ok: pulled.ok,
+    error: pulled.error,
+    output: pulled.output,
     state: after,
-    note: pulled.code === 0 ? 'updated; restart or reload DSH so the running instance loads the new code' : '',
+    note: pulled.ok ? 'updated; restart or reload DSH so the running instance loads the new code' : '',
   }
 }
 
@@ -2605,6 +2577,30 @@ let agentsService
 const lastAwarenessBySession = new Map()
 /** Plan-carry injection state per session: the block last sent and steps since it. */
 const planCarryBySession = new Map()
+/**
+ * Background update scan state. `lastCheck` is process-global: all sessions share one
+ * GitHub probe — a second session must never pay a second fetch for the same answer.
+ * `result` is the latest scan outcome; `notified` remembers per-session which SHA was
+ * already announced so the nudge lands once per version per session, not every step.
+ * A scan failure writes no result: a failed probe is not news and must not nudge.
+ */
+const updateScan = { lastCheck: undefined, inFlight: false, result: undefined, notified: new Map() }
+/**
+ * Throttled background probe. Fire-and-forget by design: the scan must never block
+ * the agent's step; its outcome lands in `updateScan.result` and surfaces at a later
+ * step as a one-line nudge. `lastCheck` is stamped at kickoff so concurrent steps
+ * cannot pile up overlapping fetches.
+ */
+function maybeUpdateScan(config) {
+  if (!config.updateScan || updateScan.inFlight) return
+  if (!decideScan({ lastCheck: updateScan.lastCheck, now: Date.now(), intervalMs: config.updateScanHours * 3600 * 1000 })) return
+  updateScan.lastCheck = Date.now()
+  updateScan.inFlight = true
+  probeUpdateRepo(PLUGIN_DIR, { fetch: true, build: BUILD })
+    .then((state) => { updateScan.result = state })
+    .catch(() => { /* 失败静默：网络抖动不是新闻，面板手动检查仍给出完整报错 */ })
+    .finally(() => { updateScan.inFlight = false })
+}
 /**
  * 本轮亲眼所见的 bash 执行（命令+退出码+输出快照），每 agent 一条。
  * DONE 报告的"证据"必须与这里的真实执行交叉比对——跨轮证据不算数，
@@ -3296,6 +3292,22 @@ export function apply(ctx, rawConfig) {
               source: { kind: 'user' },
             })
           }
+        }
+      }
+      // Proactive update scan: kick off the throttled background probe, then surface
+      // whatever a previous scan already found. The nudge lands once per version per
+      // session — decideNotice is the single arbiter, so a quiet remote costs zero
+      // tokens and a failed probe (result undefined or latest empty) stays silent.
+      maybeUpdateScan(config)
+      if (updateScan.result !== undefined) {
+        const already = updateScan.notified.get(agent.session.id)
+        if (decideNotice({ behind: updateScan.result.behind, latest: updateScan.result.latest, notifiedSha: already })) {
+          updateScan.notified.set(agent.session.id, updateScan.result.latest)
+          extras.push({
+            role: 'user', id: `update-nudge-${Date.now()}`,
+            content: [{ type: 'text', text: formatUpdateNotice({ behind: updateScan.result.behind, latest: updateScan.result.latest }) }],
+            source: { kind: 'user' },
+          })
         }
       }
       if (extras.length > 0) {

@@ -62,3 +62,11 @@ weline-better-dsh 是一个 DSH 宿主插件（cordis bundle），在宿主进�
   3. **零进展移交检测**：组合信号「目标含工作意图动词 + 该轮零写入零验证 + 报告带移交措辞（留给下一轮/后续再查等）」三者齐备才命中——单看任一信号都会误伤纯问答或正常多轮协作。命中后下一轮的目标块附带绑定语「不得再次移交」。动机：用户截图举证某会话"代码没动+原因没查实+留给下一轮"却收尾——根因是目标漂移，此检测与 plan-carry 双保险。
   4. **bashWriteTargets heredoc 误报修复**：扫描写目标前先剥离 heredoc 正文（`python3 - <<'EOF'` 内的 `>` 是比较符、`'->'` 是普通字符串，不是 shell 重定向）。探查阶段此误报咬了本会话 4 次。扫描逻辑迁移至 `promptorg.mjs` 的 `scanWriteTargets`，路径规范化函数（realpath）由宿主注入保持与锁表字节对齐。
   5. 开关：`planCarry`（总开关，默认 on）+ `planCarrySteps`（重注周期，默认 4，0=禁用周期重注），面板双语标签已挂。
+
+## 2026-12-19 深夜: 更新链路修复 + 主动更新检测
+
+- 根因：POST「立即更新」串行三段网络（前置检查 fetch + pull + 复查再 fetch），单次 fetch 实测 4.2s，串联被浏览器/网关耐心掐断，UI 落入网络失败分支显示「无法连接更新接口」。更新函数在 8fbd904 与开发版逐字节相同——升级不能顺带治好，必须修链路。
+- 修复：checkUpdate/applyUpdate 改为 updatecheck.mjs 纯逻辑的薄适配器；POST 全程只一次网络交换（前置 fetch），pull 后复查走 fast 通道读本地 refs；client.js 加 120s AbortController 超时并给出指名的超时文案。
+- 新机制：后台节流扫描（updateScan/updateScanHours，默认开、6 小时间隔，进程级共享不重复 fetch），落后时 pre-step 注入一行提示；decideScan/decideNotice 是唯二仲裁，同版本同会话只提示一次，fetch 失败静默。
+- 测试：updatecheck.mjs 11 单测全部离线 fixture 仓端到端（clone→落后检出→ff pull→内容真的变第二版），更新正确性不再依赖 GitHub 连通性才能验证。
+

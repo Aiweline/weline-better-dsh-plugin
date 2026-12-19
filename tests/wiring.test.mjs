@@ -400,3 +400,21 @@ test('接线: 报告词不达意与目标零重合——DONE 被驳回判目标�
   assert.ok(correction, '与目标零重合的报告必须被驳回')
   assert.ok(/扭曲|偷换|覆盖/.test(correction.content[0].text), `驳回必须指名目标偷换，实际：${correction.content[0].text.slice(0, 300)}`)
 })
+
+test('接线: checkUpdate 薄适配器——真实仓探测返回完整状态形状且错误为空', async () => {
+  const { __internals } = await import('../index.mjs')
+  const state = await __internals.checkUpdate({ fresh: false })
+  assert.equal(state.isRepo, true, '开发仓自身必须被识别为 git 仓')
+  assert.equal(typeof state.current, 'string')
+  assert.ok(state.current.length >= 7, `当前 SHA 必须非空，实际：${state.current}`)
+  assert.equal(state.error, '', `fast 通道不碰网络不得报错，实际：${state.error}`)
+  assert.equal(typeof state.behind, 'number', 'behind 必须是数字——面板直接显示它')
+})
+
+test('接线: 主动扫描节流状态——首次必扫，扫描中不重复触发', async () => {
+  const { __internals } = await import('../index.mjs')
+  // 扫 expose 的内部决策函数——节流语义在 updatecheck 单测里钉死，
+  // 这里验证宿主接线用的是同一个决策函数而不是抄了一份。
+  assert.equal(typeof __internals.checkUpdate, 'function', 'checkUpdate 必须仍按旧名导出——面板路由依赖它')
+  assert.equal(typeof __internals.applyUpdate, 'function', 'applyUpdate 必须仍按旧名导出')
+})

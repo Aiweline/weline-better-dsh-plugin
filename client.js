@@ -110,6 +110,8 @@ window.__ModuleLoader__.load({
         'num.staleReportLimit': 'Stale digests named per prompt',
         'num.planCarrySteps': 'Re-inject the objective every N steps (attention refresh)',
         'num.driftMinCoverage': 'Objective coverage below which DONE counts as goal substitution (0-1)',
+        'gate.updateScan': 'Proactively check for plugin updates in the background and nudge when one exists',
+        'num.updateScanHours': 'Hours between background update checks',
         taggedRoutes: 'Tagged routes',
         tagWeightNow: 'Tag weight',
         reportMetrics: 'Report knobs',
@@ -130,6 +132,7 @@ window.__ModuleLoader__.load({
         updateDirty: 'Working tree has uncommitted changes; update is blocked until they are committed.',
         updateNotRepo: 'This installation is not a git repository, so it cannot self-update.',
         updateError: 'Could not reach the update endpoint.',
+        updateTimeout: 'The update did not answer within 120s — the network to GitHub is slow; check your connection and retry.',
       },
       zh: {
         nav: 'Weline Better DSH',
@@ -218,6 +221,8 @@ window.__ModuleLoader__.load({
         'num.staleReportLimit': '每次提示最多列出的过期摘要数',
         'num.planCarrySteps': '每隔多少步重注一次目标块（注意力保鲜）',
         'num.driftMinCoverage': '目标覆盖率低于此值即判偷换目标（0-1）',
+        'gate.updateScan': '后台主动检测插件更新，有新版时在会话里提示',
+        'num.updateScanHours': '后台更新检查间隔（小时）',
         taggedRoutes: '带标签路线',
         tagWeightNow: '标签权重',
         reportMetrics: '报告参数',
@@ -238,6 +243,7 @@ window.__ModuleLoader__.load({
         updateDirty: '工作区有未提交改动，更新已阻止，请先提交。',
         updateNotRepo: '该安装不是 git 仓库，无法自动更新。',
         updateError: '无法连接更新接口。',
+        updateTimeout: '更新在 120 秒内没有回应——到 GitHub 的网络太慢，请检查网络后重试。',
       },
     }
 
@@ -267,6 +273,7 @@ window.__ModuleLoader__.load({
       'presenceInject',
       'planCarry',
       'truthAudit',
+      'updateScan',
     ]
     /**
      * Tunable metrics, staged as text and committed as numbers. `ratio` fields are
@@ -283,6 +290,7 @@ window.__ModuleLoader__.load({
       ['tagWeight', 'ratio'],
       ['planCarrySteps', 'int'],
       ['driftMinCoverage', 'ratio'],
+      ['updateScanHours', 'int'],
     ]
     /** Knobs that only affect what the prompt reports, so they live with the report. */
     const REPORT_METRICS = [['staleReportLimit', 'int']]
@@ -459,7 +467,12 @@ window.__ModuleLoader__.load({
           if (updateBusy === true || update === undefined || update === null) return
           setUpdateBusy(true)
           setUpdateMsg(null)
-          fetch('weline-better-dsh/update', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+          // The server now keeps one network exchange in the whole POST, but a slow
+          // remote can still stretch it — give the request a hard ceiling with a
+          // message that says what happened instead of the bare "cannot connect".
+          const control = new AbortController()
+          const ceiling = setTimeout(() => { control.abort() }, 120_000)
+          fetch('weline-better-dsh/update', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: control.signal })
             .then((response) => response.json())
             .then((value) => {
               setUpdate(value.state === undefined || value.state === null ? update : value.state)
@@ -467,8 +480,14 @@ window.__ModuleLoader__.load({
                 ? { ok: true, text: t('updateDone') }
                 : { ok: false, text: `${t('updateFailed')} ${String(value.error ?? '')}`.trim() })
             })
-            .catch(() => { setUpdateMsg({ ok: false, text: t('updateError') }) })
-            .finally(() => { setUpdateBusy(false) })
+            .catch((reason) => {
+              setUpdateMsg({
+                ok: false,
+                text: reason !== null && typeof reason === 'object' && reason.name === 'AbortError'
+                  ? t('updateTimeout') : t('updateError'),
+              })
+            })
+            .finally(() => { clearTimeout(ceiling); setUpdateBusy(false) })
         }
         React.useEffect(() => { loadUpdate() }, [])
 
