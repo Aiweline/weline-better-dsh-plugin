@@ -1,0 +1,32 @@
+{
+  "routes": [
+    {
+      "requirement": "按可变性重组插件提示词防漂移省缓存 + 避免零进展移交式\"不干活\"会话",
+      "steps": [
+        "先探查宿主组装机制（asar 内 dsh-system-prompt/dsh-agent 源码）：确认系统提示变更尾部追加 delta 不改写头部、pre-step 注入消息持久化进 transcript——设计必须围绕这两个契约",
+        "纯逻辑（重排/节奏/移交检测/heredoc 扫描）独立成 promptorg.mjs 单测先行，宿主接线只做薄组装",
+        "节奏类测试必须用独立会话 id——按会话记账的模块级状态会跨测试污染",
+        "写门探针脚本先 lock 再写；内联 node -e 里的对象字面量会被扫描器误判为写路径",
+        "未闭合 heredoc 按 shell 语义吞掉后续全部文本——扫描器必须镜像 shell 语义而非直觉"
+      ],
+      "pitfalls": [
+        "cadence 测试断言把'第 4 次 quiet 调用'当第 4 步——首次注入自身算第 1 步，重注发生在第 4 次 pre-step 总调用（含首次）",
+        "scanWriteTargets 不解析符号链接会与锁表（realpath）字节不齐——路径规范化函数必须依赖注入而非模块内硬编码",
+        "测试断言抄错锚点（CORE_RULES 首行是 IDENTITY: 不是 using ）——断言前先读真实常量"
+      ],
+      "files": [
+        "/Users/weline/Project/weline-better-dsh-plugin/promptorg.mjs",
+        "/Users/weline/Project/weline-better-dsh-plugin/index.mjs",
+        "/Users/weline/Project/weline-better-dsh-plugin/tests/promptorg.test.mjs",
+        "/Users/weline/Project/weline-better-dsh-plugin/tests/wiring.test.mjs"
+      ],
+      "tags": [
+        "prompt-engineering",
+        "caching",
+        "drift-prevention"
+      ],
+      "uses": 0,
+      "recordedAt": "2026-12-19T15:15:49.221Z"
+    }
+  ]
+}
