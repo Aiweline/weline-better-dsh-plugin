@@ -96,6 +96,7 @@ window.__ModuleLoader__.load({
         'gate.yieldToPlanMode': 'Stand down while plan mode is active',
         'gate.crossSession': 'Cross-session presence, architecture notices and mail',
         'gate.presenceInject': 'Inject who-is-doing-what awareness when a sibling session is active',
+        'gate.planCarry': 'Carry the objective and plan progress at the tail so the session cannot drift',
         'num.minUnderstandingChars': 'Minimum understanding length',
         'num.maxDenialsPerTurn': 'Maximum denials per turn',
         'num.minSources': 'Sources an expert must cite',
@@ -105,6 +106,7 @@ window.__ModuleLoader__.load({
         'num.routeMinSteps': 'Steps a route must have',
         'num.tagWeight': 'Share of a route score taken by tags',
         'num.staleReportLimit': 'Stale digests named per prompt',
+        'num.planCarrySteps': 'Re-inject the objective every N steps (attention refresh)',
         taggedRoutes: 'Tagged routes',
         tagWeightNow: 'Tag weight',
         reportMetrics: 'Report knobs',
@@ -199,6 +201,7 @@ window.__ModuleLoader__.load({
         'gate.yieldToPlanMode': '计划模式下自动让位',
         'gate.crossSession': '跨会话在场感知、架构通知与信件',
         'gate.presenceInject': '同项目会话活动时注入“谁在做什么”实况',
+        'gate.planCarry': '在消息流尾部携带目标与计划进度，防止会话漂移',
         'num.minUnderstandingChars': '理解段落最少字数',
         'num.maxDenialsPerTurn': '单轮最多拒绝次数',
         'num.minSources': '专家必须引用的来源数',
@@ -208,6 +211,7 @@ window.__ModuleLoader__.load({
         'num.routeMinSteps': '一条路线至少需要的步骤数',
         'num.tagWeight': '标签在路线评分中的占比',
         'num.staleReportLimit': '每次提示最多列出的过期摘要数',
+        'num.planCarrySteps': '每隔多少步重注一次目标块（注意力保鲜）',
         taggedRoutes: '带标签路线',
         tagWeightNow: '标签权重',
         reportMetrics: '报告参数',
@@ -255,6 +259,7 @@ window.__ModuleLoader__.load({
       'yieldToPlanMode',
       'crossSession',
       'presenceInject',
+      'planCarry',
     ]
     /**
      * Tunable metrics, staged as text and committed as numbers. `ratio` fields are
@@ -269,6 +274,7 @@ window.__ModuleLoader__.load({
       ['routeMatchMin', 'ratio'],
       ['routeHintMin', 'ratio'],
       ['tagWeight', 'ratio'],
+      ['planCarrySteps', 'int'],
     ]
     /** Knobs that only affect what the prompt reports, so they live with the report. */
     const REPORT_METRICS = [['staleReportLimit', 'int']]

@@ -33,6 +33,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { canon, sameProject, shortId, truncate, createSharedStore, formatAwareness } from './presence.mjs'
+import { stripHeredocBodies, scanWriteTargets, organizePromptParts, formatPlanCarry, decidePlanInjection, isStalledHandoff } from './promptorg.mjs'
 
 /**
  * The schema library DSH ships with, loaded from the running bundle.
@@ -584,6 +585,8 @@ const CONFIG_FIELDS = {
   verifyDone: { label: 'Gate: DONE marker needs verification + review evidence before commit', default: 'on' },
   enforceLock: { label: 'Gate: require a file lock before writing', default: 'on' },
   crossSession: { label: 'Cross-session presence, architecture notices and mail between sessions of one project', default: 'on' },
+  planCarry: { label: 'Carry the objective and plan progress as a tail injection so the session cannot drift', default: 'on' },
+  planCarrySteps: { label: 'Re-inject the objective every N steps even when unchanged (attention refresh)', default: 4, natural: true },
   presenceInject: { label: 'Inject who-is-doing-what awareness into the prompt when a sibling session is active', default: 'on' },
   requireDigest: { label: 'Report stale file digests in the prompt', default: 'on' },
   lockStaleHours: { label: 'A lock this old counts as left behind by an interrupted session', default: 12, natural: true },
@@ -795,6 +798,8 @@ function resolveConfig(raw) {
     verifyDone: flag(settings.verifyDone),
     enforceLock: flag(settings.enforceLock),
     crossSession: flag(settings.crossSession),
+    planCarry: flag(settings.planCarry),
+    planCarrySteps: count(settings.planCarrySteps, 4, 0),
     presenceInject: flag(settings.presenceInject),
     requireDigest: flag(settings.requireDigest),
     lockStaleHours: count(settings.lockStaleHours, 12, 1),
@@ -1718,28 +1723,11 @@ function isReadOnlyCommand(command) {
  * @returns canonical paths the command may write.
  */
 function bashWriteTargets(command, cwd) {
-  if (typeof command !== 'string') return []
-  const found = new Set()
-  const add = (raw) => {
-    const cleaned = String(raw).replace(/^['"]|['"]$/gu, '').trim()
-    if (cleaned.length === 0 || cleaned === '/dev/null') return
-    if (/^\d+$/.test(cleaned)) return
-    // Stderr-only redirections like `2>/dev/null` are plumbing, not a file write.
-    if (/^\d+>?\/?dev\/null$/u.test(cleaned)) return
-    found.add(canonicalPath(typeof cwd === 'string' && isAbsolute(cwd) && !isAbsolute(cleaned)
-      ? join(cwd, cleaned) : cleaned))
-  }
-  for (const match of command.matchAll(/(?:^|[^>])>{1,2}\s*([^\s;&|)]+)/gu)) add(match[1])
-  for (const match of command.matchAll(/\btee\s+(?:-a\s+)?([^\s;&|)]+)/gu)) add(match[1])
-  // `sed -i ... file` — the last bare token is the file being edited in place.
-  if (/\bsed\s+-i/u.test(command)) {
-    const tokens = command.split(/\s+/u).filter(token => token.length > 0 && !token.startsWith('-'))
-    add(tokens[tokens.length - 1])
-  }
-  for (const match of command.matchAll(/\b(?:rm|mv|cp|touch|truncate)\s+([^;&|]+)/gu)) {
-    for (const token of match[1].split(/\s+/u)) if (!token.startsWith('-')) add(token)
-  }
-  return [...found]
+  // Scanning logic lives in promptorg.mjs so the gate's behaviour is unit-testable
+  // without the host. Heredoc bodies are stripped there first — a python script's
+  // `>` comparisons and `'->'` strings are not shell redirections.
+  // canonicalPath (realpath) is injected so scan results byte-match the lock table.
+  return scanWriteTargets(command, cwd, canonicalPath)
 }
 
 /** Longest a plain-language line may be before it stops being plain. */
@@ -2610,6 +2598,8 @@ const sharedStore = createSharedStore({ root: SHARED_ROOT })
 let agentsService
 /** Awareness text last injected per session id, so unchanged blocks are not re-sent. */
 const lastAwarenessBySession = new Map()
+/** Plan-carry injection state per session: the block last sent and steps since it. */
+const planCarryBySession = new Map()
 
 /**
  * Deliver a cross-session note to one session: inbox-inject when the agent is
@@ -3006,7 +2996,12 @@ export function apply(ctx, rawConfig) {
           parts.push(`ROUTES: ${stored.length} solved requirement(s) are stored. Before exploring, call better_dsh(op:"match", text:<the requirement>) and follow a stored route whose steps fit; after solving one, record it with better_dsh(op:"route").`)
         }
       }
-      return parts.join('\n\n')
+      // Variability ordering: the verbatim core first, ledger/identity blocks in
+      // the middle, per-step reactive state at the tail. The host keeps the system
+      // prompt as the head of the message stream, so this ordering is what lets two
+      // sessions of one project share one cache prefix — volatile blocks clustered
+      // at the tail can no longer poison the alignment of everything behind them.
+      return organizePromptParts(parts).join('\n\n')
     },
     interpolate: false,
   }), 'weline-better-dsh: policy section')
@@ -3146,9 +3141,23 @@ export function apply(ctx, rawConfig) {
       // Hand the previous turn's written files to this turn's prompt, then start fresh.
       const previousTouched = [...(touchedByAgent.get(agent) ?? [])]
       touchedByAgent.set(agent, new Set())
+      // Stalled-handoff detection: the previous turn's report is the last assistant
+      // text before this instruction landed. If that turn ended with zero writes,
+      // zero verification and handoff phrasing while its objective carried work
+      // intent, the objective gets an enforcement line in this turn's carry block —
+      // the next round may not hand off again without either progress or a concrete
+      // blocker presented to the user.
+      const previousReport = lastAssistantText(agent.session, agent.session.seq)
+      const stalled = before?.instruction !== undefined && isStalledHandoff({
+        instruction: before.instruction,
+        lastWrite: previousProgress.lastWrite,
+        lastCheck: previousProgress.lastCheck,
+        reportText: previousReport,
+      })
       turns.set(agent, {
         previousTouched,
         previousProgress,
+        stalled,
         carry: cancelsWork(instruction) ? undefined : carried,
         cancelled: cancelsWork(instruction),
         baseSeq: agent.session.seq,
@@ -3188,6 +3197,36 @@ export function apply(ctx, rawConfig) {
       const extras = []
       const reminders = pendingStageReminders(agent.session)
       if (reminders.length > 0) extras.push(...reminders)
+      // Plan-carry: the objective and plan progress ride at the tail of the stream,
+      // the attention-hot position — a session that can always see what it has not
+      // finished cannot silently drift. Cadence is change-driven plus a periodic
+      // refresh: injected messages persist in the transcript, so blind repetition
+      // would inflate history for zero gain.
+      if (config.planCarry) {
+        const turnState = turns.get(agent)
+        const objective = turnState?.instruction ?? turnState?.carry?.instruction ?? ''
+        if (objective.length > 0) {
+          const todos = projections !== undefined ? readTodos(projections, agent.session) : null
+          const enforcement = turnState?.stalled === true
+            ? '上一轮目标未达成且无实质进展（零写入零验证即移交）：本轮必须推进，或向用户摆出具体阻塞——不得再次移交。'
+            : null
+          const block = formatPlanCarry({ instruction: objective, todos, maxInstructionChars: 120, enforcement })
+          const carryState = planCarryBySession.get(agent.session.id) ?? { lastBlock: undefined, stepsSince: 0 }
+          carryState.stepsSince += 1
+          if (decidePlanInjection({ block, lastBlock: carryState.lastBlock, stepsSince: carryState.stepsSince, everySteps: config.planCarrySteps })) {
+            carryState.lastBlock = block
+            // The injecting step is step 1 of the next cycle, so "every N steps"
+            // means the Nth step after the last injection carries it again.
+            carryState.stepsSince = 1
+            extras.push({
+              role: 'user', id: `plan-carry-${Date.now()}`,
+              content: [{ type: 'text', text: block }],
+              source: { kind: 'user' },
+            })
+          }
+          planCarryBySession.set(agent.session.id, carryState)
+        }
+      }
       // Cross-session layer, appended to the same decision: unread mail first
       // (someone explicitly asked for this session's attention), then the compact
       // awareness block — only when its content changed since the last injection,
